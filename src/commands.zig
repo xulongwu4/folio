@@ -4,6 +4,8 @@ const annotations = @import("annotations.zig");
 
 pub const Theme = enum { system, light, dark };
 
+pub const ConfigAction = enum { edit, reload };
+
 pub const Command = union(enum) {
     none,
     goto: u32,
@@ -41,6 +43,8 @@ pub const Command = union(enum) {
     tabclose,
     /// Close the window.
     quitall,
+    /// Open the config file in the default editor (creating it), or reload it.
+    config: ConfigAction,
     /// Known command with bad arguments; the payload is its usage text.
     usage: []const u8,
     unknown: []const u8,
@@ -73,6 +77,7 @@ pub const specs = [_]Spec{
     .{ .name = "close", .usage = "close" },
     .{ .name = "only", .usage = "only" },
     .{ .name = "quitall", .usage = "quitall" },
+    .{ .name = "config", .usage = "config [edit|reload]" },
 };
 
 const aliases = [_][2][]const u8{
@@ -158,6 +163,10 @@ pub fn parse(line: []const u8) Command {
     if (eql(u8, name, "close")) return .close;
     if (eql(u8, name, "only")) return .only;
     if (eql(u8, name, "quitall")) return .quitall;
+    if (eql(u8, name, "config")) {
+        if (arg.len == 0) return .{ .config = .edit };
+        return .{ .config = std.meta.stringToEnum(ConfigAction, arg) orelse return usage };
+    }
     unreachable;
 }
 
@@ -251,4 +260,10 @@ test "tab and pane commands" {
     try std.testing.expectEqual(Command.close, parse("clo"));
     try std.testing.expectEqual(Command.quitall, parse("qa"));
     try std.testing.expectEqual(@as(?[]const u8, null), parse("o").open);
+}
+
+test "config command" {
+    try std.testing.expectEqual(Command{ .config = .edit }, parse("config"));
+    try std.testing.expectEqual(Command{ .config = .reload }, parse("conf reload"));
+    try std.testing.expectEqualStrings("config [edit|reload]", parse("config x").usage);
 }

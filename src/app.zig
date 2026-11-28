@@ -14,6 +14,8 @@ const annotations = @import("annotations.zig");
 const freetext = @import("freetext.zig");
 const Book = @import("book.zig").Book;
 const Session = @import("session.zig").Session;
+const config = @import("config.zig");
+const text_mod = @import("text.zig");
 
 const gpa = std.heap.c_allocator;
 const css = @embedFile("style.css");
@@ -45,9 +47,159 @@ fn onStartup(_: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
     c.gtk_css_provider_load_from_string(provider, css);
     c.gtk_style_context_add_provider_for_display(c.gdk_display_get_default(), @ptrCast(@alignCast(provider)), c.GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     c.g_object_unref(provider);
+    swatch_css = c.gtk_css_provider_new();
+    c.gtk_style_context_add_provider_for_display(c.gdk_display_get_default(), @ptrCast(@alignCast(swatch_css)), c.GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     const sm = c.adw_style_manager_get_default();
     gtk.connect(sm, "notify::dark", &onStyleChanged, null);
     gtk.connect(sm, "notify::accent-color-rgba", &onStyleChanged, null);
+    if (c.g_getenv("FOLIO_CONFIG")) |env| {
+        config_path = c.g_strdup(env);
+    } else {
+        config_path = c.g_build_filename(c.g_get_user_config_dir(), "folio", "config.ini", @as(?*anyopaque, null));
+    }
+    loadConfig(true);
+    watchConfig();
+}
+
+// ----- config file -----
+
+var config_path: [*c]u8 = null;
+var config_loaded: ?config.Loaded = null;
+var config_monitor: ?*c.GFileMonitor = null;
+var config_timeout: c_uint = 0;
+var swatch_css: ?*c.GtkCssProvider = null;
+/// A config problem to show in the first window, when none was open yet.
+var config_notice: [320]u8 = undefined;
+var config_notice_len: usize = 0;
+
+fn configName() []const u8 {
+    return std.fs.path.basename(gtk.cstr(config_path));
+}
+
+/// Read the config file, or the defaults when it does not exist, and
+/// apply it to everything.
+fn loadConfig(initial: bool) void {
+    var contents: [*c]u8 = null;
+    var len: c.gsize = 0;
+    const src: []const u8 = if (c.g_file_get_contents(config_path, &contents, &len, null) != 0) contents[0..len] else "";
+    defer if (contents != null) c.g_free(contents);
+    const loaded = config.parse(gpa, src) catch return;
+    const old = config.current;
+    config.current = loaded.config;
+    applyConfig(old, initial);
+    if (config_loaded) |*l| l.deinit();
+    config_loaded = loaded;
+    reportConfig(loaded.diags);
+}
+
+fn reportConfig(diags: []const config.Diag) void {
+    config_notice_len = 0;
+    for (diags) |d| std.log.warn("{s}:{d}: {s}", .{ gtk.cstr(config_path), d.line, d.msg });
+    if (diags.len == 0) return;
+    const d = diags[0];
+    var w: std.Io.Writer = .fixed(&config_notice);
+    w.print("{s}:{d}: {s}", .{ configName(), d.line, d.msg }) catch {};
+    if (diags.len > 1) w.print("  (+{d} more)", .{diags.len - 1}) catch {};
+    config_notice_len = w.end;
+    if (readers.items.len == 0) return;
+    for (readers.items) |r| r.toast("{s}", .{config_notice[0..config_notice_len]});
+    config_notice_len = 0;
+}
+
+fn rgbBytes(v: u32) [3]u8 {
+    return .{ @truncate(v >> 16), @truncate(v >> 8), @truncate(v) };
+}
+
+fn applyConfig(old: config.Config, initial: bool) void {
+    const cur = &config.current;
+    keymap.normal_bindings = cur.normal_keys;
+    keymap.visual_bindings = cur.visual_keys;
+    for (readers.items) |r| r.keys.reset();
+    const relayout = initial or old.margin != cur.margin or old.page_gap != cur.page_gap;
+    layout.margin = cur.margin;
+    layout.gap = cur.page_gap;
+    text_mod.hint_alphabet = cur.hint_chars;
+    annotations.palette = cur.palette;
+    document.night_paper = rgbBytes(cur.night_paper);
+    document.night_ink = rgbBytes(cur.night_ink);
+    updateSwatchCss();
+    if (initial or old.theme != cur.theme) {
+        c.adw_style_manager_set_color_scheme(c.adw_style_manager_get_default(), switch (cur.theme) {
+            .system => c.ADW_COLOR_SCHEME_DEFAULT,
+            .light => c.ADW_COLOR_SCHEME_FORCE_LIGHT,
+            .dark => c.ADW_COLOR_SCHEME_FORCE_DARK,
+        });
+    }
+    const text_changed = old.text_color != cur.text_color or old.text_size != cur.text_size or old.text_box != cur.text_box or !std.mem.eql(u8, old.text_font, cur.text_font);
+    if (initial or text_changed) {
+        ft_last.color = cur.text_color;
+        ft_last.size = cur.text_size;
+        ft_last.box = cur.text_box;
+        ft_last.font = .{};
+        if (cur.text_font.len > 0 and !matchFamily(cur.text_font, &ft_last.font)) ft_last.font.set(cur.text_font);
+    }
+    for (panes.items) |p| {
+        p.viewer.refresh(relayout);
+        p.syncPopovers();
+    }
+}
+
+/// Colors of the swatch buttons: between the highlight and the ink color.
+fn updateSwatchCss() void {
+    const provider = swatch_css orelse return;
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    for (annotations.palette, 0..) |col, i| {
+        var mixed: u32 = 0;
+        for (0..3) |k| {
+            const sh: u5 = @intCast(16 - 8 * k);
+            const a = (col.light >> sh) & 0xff;
+            const b = (col.strong >> sh) & 0xff;
+            mixed |= ((a + b) / 2) << sh;
+        }
+        w.print("button.swatch-{d} {{ background: #{x:0>6}; }}\n", .{ i, mixed }) catch {};
+    }
+    w.writeByte(0) catch return;
+    c.gtk_css_provider_load_from_string(provider, @ptrCast(w.buffered().ptr));
+}
+
+/// Watch the config file and reload it when it changes.
+fn watchConfig() void {
+    if (config_monitor) |m| {
+        _ = c.g_file_monitor_cancel(m);
+        c.g_object_unref(m);
+        config_monitor = null;
+    }
+    const file = c.g_file_new_for_path(config_path);
+    defer c.g_object_unref(file);
+    config_monitor = c.g_file_monitor_file(file, c.G_FILE_MONITOR_WATCH_MOVES, null, null);
+    if (config_monitor) |m| gtk.connect(m, "changed", &onConfigChanged, null);
+}
+
+fn onConfigChanged(_: ?*anyopaque, _: ?*anyopaque, _: ?*anyopaque, _: c.GFileMonitorEvent, _: ?*anyopaque) callconv(.c) void {
+    // Editors save in several steps; wait for the last one.
+    if (config_timeout != 0) _ = c.g_source_remove(config_timeout);
+    config_timeout = c.g_timeout_add(150, @ptrCast(&onConfigTimeout), null);
+}
+
+fn onConfigTimeout(_: ?*anyopaque) callconv(.c) c.gboolean {
+    config_timeout = 0;
+    loadConfig(false);
+    return 0;
+}
+
+/// Night mode for new windows and panes.
+fn nightStart() bool {
+    return switch (config.current.night) {
+        .remember => session.recolor(),
+        .on => true,
+        .off => false,
+    };
+}
+
+/// The view of a document opened for the first time.
+fn defaultView() layout.ViewState {
+    return .{ .fit = config.current.fit, .scale = config.current.zoom / 100 * 96.0 / 72.0 };
 }
 
 fn onStyleChanged(_: ?*anyopaque, _: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
@@ -470,8 +622,9 @@ const Pane = struct {
             .text_requested = &onTextRequested,
             .text_edit = &onTextEdit,
         };
+        viewer.color_idx = config.current.default_color % annotations.palette.len;
         self.syncStyle();
-        viewer.setRecolor(session.recolor());
+        viewer.setRecolor(nightStart());
         try panes.append(gpa, self);
         return self;
     }
@@ -583,7 +736,7 @@ const Pane = struct {
         self.detach();
         self.book = book;
         self.shown_page = std.math.maxInt(usize);
-        self.reattach(st orelse session.get(@ptrCast(book.uri)));
+        self.reattach(st orelse session.get(@ptrCast(book.uri)) orelse defaultView());
         self.updateTabChrome();
         if (self.isActive()) self.win.paneChanged() else if (self.tab) |t| self.win.updateTabTitle(t);
     }
@@ -767,7 +920,7 @@ const Pane = struct {
                 return true;
             },
             .draw => {
-                if (key.special == .escape or (!key.ctrl and key.char == 'D')) {
+                if (key.special == .escape) {
                     v.setDrawMode(false);
                     return true;
                 }
@@ -1615,7 +1768,7 @@ const Reader = struct {
             .bar_entry = bar_entry,
             .bar_hint = bar_hint,
         };
-        c.gtk_toggle_button_set_active(self.recolor_btn, @intFromBool(session.recolor()));
+        c.gtk_toggle_button_set_active(self.recolor_btn, @intFromBool(nightStart()));
 
         gtk.connect(outline_list, "row-activated", &onOutlineActivated, self);
         gtk.connect(annot_list, "row-activated", &onAnnotActivated, self);
@@ -1647,6 +1800,10 @@ const Reader = struct {
         self.addAction("close-pane", &actClosePane);
 
         try readers.append(gpa, self);
+        if (config_notice_len > 0) {
+            self.toast("{s}", .{config_notice[0..config_notice_len]});
+            config_notice_len = 0;
+        }
         return self;
     }
 
@@ -2190,10 +2347,39 @@ const Reader = struct {
         const dialog = c.adw_shortcuts_dialog_new();
         for (help_sections) |sec| {
             const section = c.adw_shortcuts_section_new(sec.title);
-            for (sec.items) |it| c.adw_shortcuts_section_add(section, c.adw_shortcuts_item_new(it[0], it[1]));
+            for (sec.items) |it| {
+                var buf: [512]u8 = undefined;
+                const accel = helpAccel(it.keys, &buf);
+                if (accel.len == 0) continue;
+                c.adw_shortcuts_section_add(section, c.adw_shortcuts_item_new(it.title, accel.ptr));
+            }
             c.adw_shortcuts_dialog_add(@ptrCast(@alignCast(dialog)), section);
         }
         c.adw_dialog_present(@ptrCast(@alignCast(dialog)), @ptrCast(@alignCast(self.window)));
+    }
+
+    /// Open the config file in the default editor, writing the commented
+    /// defaults first when it does not exist.
+    fn editConfig(self: *Reader) void {
+        const file = c.g_file_new_for_path(config_path);
+        defer c.g_object_unref(file);
+        if (c.g_file_test(config_path, c.G_FILE_TEST_EXISTS) == 0) {
+            const dir = c.g_path_get_dirname(config_path);
+            defer c.g_free(dir);
+            _ = c.g_mkdir_with_parents(dir, 0o755);
+            const tpl = config.template(gpa) catch return;
+            defer gpa.free(tpl);
+            var err: ?*c.GError = null;
+            if (c.g_file_set_contents(config_path, tpl.ptr, @intCast(tpl.len), @ptrCast(&err)) == 0) {
+                defer if (err) |e| c.g_error_free(e);
+                return self.toast("Could not write {s}: {s}", .{ gtk.cstr(config_path), if (err) |e| gtk.cstr(e.message) else "unknown error" });
+            }
+            watchConfig();
+        }
+        const launcher = c.gtk_file_launcher_new(file);
+        defer c.g_object_unref(launcher);
+        c.gtk_file_launcher_launch(launcher, self.window, null, null, null);
+        self.toast("Editing {s}  ·  changes apply when you save", .{gtk.cstr(config_path)});
     }
     fn openBar(self: *Reader, mode: BarMode) void {
         if (mode == .search and self.activeBook() == null) return self.toast("Open a document to search", .{});
@@ -2307,6 +2493,14 @@ const Reader = struct {
             .help => self.showHelp(),
             .quit, .close => self.closePane(pane),
             .quitall => c.gtk_window_close(self.window),
+            .config => |act| switch (act) {
+                .edit => self.editConfig(),
+                .reload => {
+                    loadConfig(false);
+                    watchConfig();
+                    if (config_loaded.?.diags.len == 0) self.toast("Reloaded {s}", .{configName()});
+                },
+            },
             .tabnew => |path| self.tabNew(path),
             .tabclose => if (pane.tab) |t| c.adw_tab_view_close_page(self.tab_view, t),
             .split => |path| self.splitPath(pane, c.GTK_ORIENTATION_VERTICAL, path),
@@ -2724,7 +2918,7 @@ fn appendSwatches(box: anytype, data: ?*anyopaque) void {
         const b = c.gtk_button_new();
         var buf: [48]u8 = undefined;
         gtk.addClass(b, "swatch");
-        gtk.addClass(b, gtk.printZ(&buf, "swatch-{s}", .{col.name}));
+        gtk.addClass(b, gtk.printZ(&buf, "swatch-{d}", .{i}));
         c.gtk_widget_set_tooltip_text(b, gtk.printZ(&buf, "{s} ({d})", .{ col.name, i + 1 }));
         c.gtk_widget_set_focus_on_click(b, 0);
         c.gtk_widget_set_valign(b, c.GTK_ALIGN_CENTER);
@@ -2781,9 +2975,7 @@ fn toKey(keyval: c_uint, mods: c.GdkModifierType) ?keymap.Key {
         c.GDK_KEY_Escape => .escape,
         c.GDK_KEY_Tab, c.GDK_KEY_ISO_Left_Tab => .tab,
         c.GDK_KEY_Delete, c.GDK_KEY_KP_Delete => .delete,
-        c.GDK_KEY_F1 => .f1,
-        c.GDK_KEY_F9 => .f9,
-        c.GDK_KEY_F11 => .f11,
+        c.GDK_KEY_F1...c.GDK_KEY_F12 => @enumFromInt(@intFromEnum(keymap.Special.f1) + (keyval - c.GDK_KEY_F1)),
         else => .none,
     };
     if (key.special == .none) {
@@ -2794,78 +2986,127 @@ fn toKey(keyval: c_uint, mods: c.GdkModifierType) ?keymap.Key {
     return key;
 }
 
-const HelpSection = struct { title: [*:0]const u8, items: []const [2][*:0]const u8 };
+const HelpKeys = union(enum) {
+    normal: []const keymap.Id,
+    visual: []const keymap.VisualId,
+    fixed: []const u8,
+};
+
+const HelpItem = struct { title: [*:0]const u8, keys: HelpKeys };
+
+const HelpSection = struct { title: [*:0]const u8, items: []const HelpItem };
+
+/// The accelerators of a help item in AdwShortcutLabel syntax, from the
+/// current key bindings.
+fn helpAccel(keys: HelpKeys, buf: []u8) [:0]const u8 {
+    var len: usize = 0;
+    const add = struct {
+        fn f(b: []u8, l: *usize, s: []const u8) void {
+            if (s.len == 0 or l.* + s.len + 2 > b.len) return;
+            if (l.* > 0) {
+                b[l.*] = ' ';
+                l.* += 1;
+            }
+            @memcpy(b[l.*..][0..s.len], s);
+            l.* += s.len;
+        }
+    }.f;
+    var tmp: [64]u8 = undefined;
+    switch (keys) {
+        .fixed => |s| add(buf, &len, s),
+        .normal => |ids| for (ids) |id| for (keymap.normal_bindings) |b| {
+            if (b.id == id) add(buf, &len, keymap.formatSeq(b.seq, .gtk, &tmp));
+        },
+        .visual => |ids| for (ids) |id| for (keymap.visual_bindings) |b| {
+            if (b.id == id) add(buf, &len, keymap.formatSeq(b.seq, .gtk, &tmp));
+        },
+    }
+    buf[len] = 0;
+    return buf[0..len :0];
+}
+
+fn nk(comptime ids: []const keymap.Id) HelpKeys {
+    return .{ .normal = ids };
+}
+
+fn vk(comptime ids: []const keymap.VisualId) HelpKeys {
+    return .{ .visual = ids };
+}
+
+fn fx(comptime s: []const u8) HelpKeys {
+    return .{ .fixed = s };
+}
 
 const help_sections = [_]HelpSection{
     .{ .title = "Navigation", .items = &.{
-        .{ "Scroll down / up", "j k" },
-        .{ "Scroll left / right", "h l" },
-        .{ "Half a screen down / up", "<ctrl>d <ctrl>u" },
-        .{ "Screen down", "space Page_Down <ctrl>f" },
-        .{ "Screen up", "<shift>space Page_Up <ctrl>b" },
-        .{ "Next page", "<shift>j bracketright" },
-        .{ "Previous page", "<shift>k bracketleft" },
-        .{ "First page", "g+g Home" },
-        .{ "Last page", "<shift>g End" },
-        .{ "Go to page N (type the number first, e.g. 12G)", "<shift>g" },
+        .{ .title = "Scroll down / up", .keys = nk(&.{ .scroll_down, .scroll_up }) },
+        .{ .title = "Scroll left / right", .keys = nk(&.{ .scroll_left, .scroll_right }) },
+        .{ .title = "Half a screen down / up", .keys = nk(&.{ .half_down, .half_up }) },
+        .{ .title = "Screen down", .keys = nk(&.{.screen_down}) },
+        .{ .title = "Screen up", .keys = nk(&.{.screen_up}) },
+        .{ .title = "Next page", .keys = nk(&.{.next_page}) },
+        .{ .title = "Previous page", .keys = nk(&.{.prev_page}) },
+        .{ .title = "First page", .keys = nk(&.{.first_page}) },
+        .{ .title = "Last page", .keys = nk(&.{.last_page}) },
+        .{ .title = "Go to page N (type the number first, e.g. 12G)", .keys = nk(&.{.last_page}) },
     } },
     .{ .title = "Zoom", .items = &.{
-        .{ "Zoom in", "plus <ctrl>equal" },
-        .{ "Zoom out", "minus <ctrl>minus" },
-        .{ "Actual size", "<ctrl>0" },
-        .{ "Fit width", "s" },
-        .{ "Fit page", "a" },
+        .{ .title = "Zoom in", .keys = nk(&.{.zoom_in}) },
+        .{ .title = "Zoom out", .keys = nk(&.{.zoom_out}) },
+        .{ .title = "Actual size", .keys = nk(&.{.zoom_reset}) },
+        .{ .title = "Fit width", .keys = nk(&.{.fit_width}) },
+        .{ .title = "Fit page", .keys = nk(&.{.fit_page}) },
     } },
     .{ .title = "Search and Commands", .items = &.{
-        .{ "Search", "slash" },
-        .{ "Next match", "n" },
-        .{ "Previous match", "<shift>n" },
-        .{ "Command bar (goto, zoom, fit, find, open, theme…)", "colon" },
-        .{ "Complete command", "Tab" },
+        .{ .title = "Search", .keys = nk(&.{.search}) },
+        .{ .title = "Next match", .keys = nk(&.{.search_next}) },
+        .{ .title = "Previous match", .keys = nk(&.{.search_prev}) },
+        .{ .title = "Command bar (goto, zoom, fit, find, open, theme, config…)", .keys = nk(&.{.command}) },
+        .{ .title = "Complete command", .keys = fx("Tab") },
     } },
     .{ .title = "View", .items = &.{
-        .{ "Contents sidebar", "t F9" },
-        .{ "Night mode", "i" },
-        .{ "Fullscreen", "<shift>f F11" },
-        .{ "Hide the header bar", "b" },
+        .{ .title = "Contents sidebar", .keys = nk(&.{.outline}) },
+        .{ .title = "Night mode", .keys = nk(&.{.night}) },
+        .{ .title = "Fullscreen", .keys = nk(&.{.fullscreen}) },
+        .{ .title = "Hide the header bar", .keys = nk(&.{.chrome}) },
     } },
     .{ .title = "General", .items = &.{
-        .{ "Open a document", "o <ctrl>o" },
-        .{ "Reload", "<shift>r" },
-        .{ "Keyboard shortcuts", "question F1" },
-        .{ "Close the pane", "q" },
-        .{ "Close the window", "<ctrl>q" },
+        .{ .title = "Open a document", .keys = nk(&.{.open}) },
+        .{ .title = "Reload", .keys = nk(&.{.reload}) },
+        .{ .title = "Keyboard shortcuts", .keys = nk(&.{.help}) },
+        .{ .title = "Close the pane", .keys = nk(&.{.close_pane}) },
+        .{ .title = "Close the window", .keys = nk(&.{.quit}) },
     } },
     .{ .title = "Annotations", .items = &.{
-        .{ "Select text by word labels", "v" },
-        .{ "Extend the selection", "h l w b e j k" },
-        .{ "Highlight, underline or strike out", "a u x" },
-        .{ "Highlight with a note", "n" },
-        .{ "Copy the selection", "y" },
-        .{ "Add a sticky note", "c" },
-        .{ "Add a text box (or double-click the page)", "<shift>t" },
-        .{ "Text box: color, size and frame while typing", "<ctrl>1 <ctrl>0 <ctrl>equal <ctrl>minus <ctrl>b" },
-        .{ "Text box: cycle the font while typing", "<ctrl>f" },
-        .{ "Selected text box: size and frame", "less greater <shift>b" },
-        .{ "Move the selected note, drawing or text box", "<shift>h <shift>j <shift>k <shift>l" },
-        .{ "Draw freehand", "<shift>d" },
-        .{ "Pick a color", "1 2 3 4 5 6" },
-        .{ "Edit the note of the selected annotation", "e" },
-        .{ "Delete the selected annotation", "d Delete" },
-        .{ "Undo / redo", "u <ctrl>r" },
-        .{ "Annotations sidebar", "<shift>a" },
-        .{ "Save annotations into the PDF", "<ctrl>s" },
+        .{ .title = "Select text by word labels", .keys = nk(&.{.visual}) },
+        .{ .title = "Extend the selection", .keys = vk(&.{ .left, .right, .word_next, .word_prev, .word_end, .down, .up, .line_start, .line_end }) },
+        .{ .title = "Highlight, underline or strike out", .keys = vk(&.{ .highlight, .underline, .strikeout }) },
+        .{ .title = "Highlight with a note", .keys = vk(&.{.highlight_note}) },
+        .{ .title = "Copy the selection", .keys = vk(&.{.copy}) },
+        .{ .title = "Add a sticky note", .keys = nk(&.{.add_note}) },
+        .{ .title = "Add a text box (or double-click the page)", .keys = nk(&.{.add_text}) },
+        .{ .title = "Text box: color, size and frame while typing", .keys = fx("<ctrl>1 <ctrl>0 <ctrl>equal <ctrl>minus <ctrl>b") },
+        .{ .title = "Text box: cycle the font while typing", .keys = fx("<ctrl>f") },
+        .{ .title = "Selected text box: size and frame", .keys = fx("less greater <shift>b") },
+        .{ .title = "Move the selected note, drawing or text box", .keys = fx("<shift>h <shift>j <shift>k <shift>l") },
+        .{ .title = "Draw freehand", .keys = nk(&.{.draw}) },
+        .{ .title = "Pick a color", .keys = fx("1 2 3 4 5 6") },
+        .{ .title = "Edit the note of the selected annotation", .keys = nk(&.{.edit}) },
+        .{ .title = "Delete the selected annotation", .keys = nk(&.{.delete}) },
+        .{ .title = "Undo", .keys = nk(&.{.undo}) },
+        .{ .title = "Redo", .keys = nk(&.{.redo}) },
+        .{ .title = "Annotations sidebar", .keys = nk(&.{.annotations}) },
+        .{ .title = "Save annotations into the PDF", .keys = nk(&.{.write}) },
     } },
     .{ .title = "Tabs and Panes", .items = &.{
-        .{ "New tab", "<ctrl>t" },
-        .{ "Next / previous tab", "g+t g+<shift>t <ctrl>Page_Down <ctrl>Page_Up" },
-        .{ "Go to tab N", "<ctrl>1 <ctrl>9" },
-        .{ "Split side by side", "<ctrl>w+v" },
-        .{ "Split top and bottom", "<ctrl>w+s" },
-        .{ "Move to the pane left, below, above or right", "<ctrl>w+h <ctrl>w+j <ctrl>w+k <ctrl>w+l" },
-        .{ "Next / previous pane", "<ctrl>w+w <ctrl>w+<shift>w" },
-        .{ "Close the pane", "<ctrl>w+q" },
-        .{ "Close the other panes", "<ctrl>w+o" },
-        .{ "Make the panes equal", "<ctrl>w+equal" },
+        .{ .title = "New tab", .keys = nk(&.{.tab_new}) },
+        .{ .title = "Next / previous tab", .keys = nk(&.{ .tab_next, .tab_prev }) },
+        .{ .title = "Go to tab N", .keys = nk(&.{ .tab_1, .tab_9 }) },
+        .{ .title = "Split side by side", .keys = nk(&.{.pane_vsplit}) },
+        .{ .title = "Split top and bottom", .keys = nk(&.{.pane_split}) },
+        .{ .title = "Move to the pane left, below, above or right", .keys = nk(&.{ .pane_left, .pane_down, .pane_up, .pane_right }) },
+        .{ .title = "Next / previous pane", .keys = nk(&.{ .pane_next, .pane_prev }) },
+        .{ .title = "Close the other panes", .keys = nk(&.{.pane_only}) },
+        .{ .title = "Make the panes equal", .keys = nk(&.{.pane_equalize}) },
     } },
 };

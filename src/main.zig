@@ -15,4 +15,5 @@ test {
     _ = @import("document.zig");
     _ = @import("viewer.zig");
     _ = @import("pdfap.zig");
+    _ = @import("config.zig");
 }

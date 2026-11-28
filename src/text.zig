@@ -295,7 +295,7 @@ fn collapse(gpa: std.mem.Allocator, cps: []const u21) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-pub const hint_alphabet = "sadfjklewcmpgh";
+pub var hint_alphabet: []const u8 = "sadfjklewcmpgh";
 
 pub fn hintWidth(n: usize) usize {
     var w: usize = 1;

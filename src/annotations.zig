@@ -56,7 +56,7 @@ pub const Box = enum {
 /// light tints highlights and box fills, strong draws marks, dark draws text.
 pub const Color = struct { name: []const u8, light: u32, strong: u32, dark: u32 };
 
-pub const palette = [_]Color{
+pub const default_palette = [_]Color{
     .{ .name = "yellow", .light = 0xffe066, .strong = 0xf5c211, .dark = 0x946c00 },
     .{ .name = "green", .light = 0xb2f2bb, .strong = 0x2ec27e, .dark = 0x1d7a46 },
     .{ .name = "blue", .light = 0xa5d8ff, .strong = 0x3584e4, .dark = 0x1a5fb4 },
@@ -64,6 +64,9 @@ pub const palette = [_]Color{
     .{ .name = "orange", .light = 0xffc078, .strong = 0xe66100, .dark = 0xb34700 },
     .{ .name = "purple", .light = 0xd0bfff, .strong = 0x9141ac, .dark = 0x613583 },
 };
+
+/// The colors of keys 1-6; the config file can change them.
+pub var palette: [default_palette.len]Color = default_palette;
 
 /// Default color of text boxes.
 pub const text_black: u32 = 0x1e1e1e;

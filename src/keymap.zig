@@ -1,16 +1,20 @@
-//! Vim-style key handling: counts (12G), the g prefix (gg), the Ctrl-w
-//! prefix for panes and single keys.
+//! Vim-style key handling. Bindings map key sequences, written in Vim
+//! notation ("j", "gg", "<C-w>v", "<S-Space>"), to actions. A count typed
+//! before a binding (12G) is passed to its action. The config file can
+//! replace the default bindings below.
 const std = @import("std");
 const text = @import("text.zig");
 const Kind = @import("annotations.zig").Kind;
 
-pub const Special = enum { none, up, down, left, right, page_up, page_down, home, end, escape, tab, delete, f1, f9, f11 };
+pub const Special = enum { none, up, down, left, right, page_up, page_down, home, end, escape, tab, delete, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12 };
 
 pub const Key = struct {
     /// Unicode character produced by the key; 0 for non-printing keys.
     char: u21 = 0,
     special: Special = .none,
     ctrl: bool = false,
+    /// In a binding: Shift must be held. Shift is part of most characters
+    /// already ("J"), so it only matters for space and the special keys.
     shift: bool = false,
 };
 
@@ -83,166 +87,202 @@ pub const Action = union(enum) {
     tab_goto: u32,
 };
 
-pub const Keymap = struct {
-    count: u32 = 0,
-    g_prefix: bool = false,
-    w_prefix: bool = false,
-
-    pub fn reset(self: *Keymap) void {
-        self.* = .{};
-    }
-
-    pub fn isPending(self: Keymap) bool {
-        return self.count > 0 or self.g_prefix or self.w_prefix;
-    }
-
-    /// Text of the pending prefix, e.g. "12g" or "Ctrl-w".
-    pub fn describe(self: Keymap, buf: []u8) []const u8 {
-        var len: usize = 0;
-        if (self.count > 0) len = (std.fmt.bufPrint(buf, "{d}", .{self.count}) catch return "").len;
-        if (self.g_prefix and len < buf.len) {
-            buf[len] = 'g';
-            len += 1;
-        }
-        if (self.w_prefix) {
-            const w = "Ctrl-w";
-            const n = @min(w.len, buf.len - len);
-            @memcpy(buf[len..][0..n], w[0..n]);
-            len += n;
-        }
-        return buf[0..len];
-    }
-
-    /// Feed one key press. Returns an action once a binding is complete.
-    pub fn feed(self: *Keymap, key: Key) ?Action {
-        const plain = !key.ctrl and key.special == .none;
-        const digit = key.char >= '0' and key.char <= '9';
-        if (self.w_prefix) {
-            self.reset();
-            return if (paneKey(key)) |op| .{ .pane = op } else null;
-        }
-        if (plain and digit and !self.g_prefix and (key.char != '0' or self.count > 0)) {
-            self.count = @min(self.count * 10 + (key.char - '0'), 999_999);
-            return null;
-        }
-        const n: u32 = if (self.count == 0) 1 else self.count;
-        const counted = self.count > 0;
-        if (self.g_prefix) {
-            self.reset();
-            if (plain and key.char == 'g') return if (counted) .{ .goto_page = n } else .first_page;
-            if (plain and key.char == 't') return if (counted) .{ .tab_goto = n } else .{ .tab_next = 1 };
-            if (plain and key.char == 'T') return .{ .tab_prev = n };
-            return null;
-        }
-        if (plain and key.char == 'g') {
-            self.g_prefix = true;
-            return null;
-        }
-        if (key.ctrl and key.char == 'w') {
-            self.reset();
-            self.w_prefix = true;
-            return null;
-        }
-        self.reset();
-        if (key.ctrl and key.special == .page_down) return .{ .tab_next = n };
-        if (key.ctrl and key.special == .page_up) return .{ .tab_prev = n };
-        if (key.ctrl) return switch (key.char) {
-            'd' => .{ .half_down = n },
-            'u' => .{ .half_up = n },
-            'f' => .{ .screen_down = n },
-            'b' => .{ .screen_up = n },
-            '=', '+' => .{ .zoom_in = n },
-            '-' => .{ .zoom_out = n },
-            '0' => .zoom_reset,
-            'o' => .open_file,
-            'r' => .{ .redo = n },
-            'z' => if (key.shift) .{ .redo = n } else .{ .undo = n },
-            'Z' => .{ .redo = n },
-            's' => .write,
-            't' => .tab_new,
-            '1'...'9' => .{ .tab_goto = key.char - '0' },
-            'q' => .quit,
-            else => null,
-        };
-        return switch (key.special) {
-            .none => plainKey(key, n, counted),
-            .down => .{ .scroll_down = n },
-            .up => .{ .scroll_up = n },
-            .left => .{ .scroll_left = n },
-            .right => .{ .scroll_right = n },
-            .page_down => .{ .screen_down = n },
-            .page_up => .{ .screen_up = n },
-            .home => .first_page,
-            .end => if (counted) .{ .goto_page = n } else .last_page,
-            .escape => .escape,
-            .tab, .f9 => .toggle_outline,
-            .delete => .delete_annot,
-            .f1 => .help,
-            .f11 => .toggle_fullscreen,
-        };
-    }
+/// Actions that keys can be bound to; the config file names them with
+/// dashes ("scroll-down").
+pub const Id = enum {
+    scroll_down,
+    scroll_up,
+    scroll_left,
+    scroll_right,
+    half_down,
+    half_up,
+    screen_down,
+    screen_up,
+    next_page,
+    prev_page,
+    first_page,
+    last_page,
+    zoom_in,
+    zoom_out,
+    zoom_reset,
+    fit_width,
+    fit_page,
+    search,
+    search_next,
+    search_prev,
+    command,
+    outline,
+    annotations,
+    night,
+    fullscreen,
+    chrome,
+    open,
+    reload,
+    help,
+    close_pane,
+    quit,
+    escape,
+    visual,
+    add_note,
+    add_text,
+    draw,
+    delete,
+    edit,
+    undo,
+    redo,
+    write,
+    tab_new,
+    tab_next,
+    tab_prev,
+    tab_1,
+    tab_2,
+    tab_3,
+    tab_4,
+    tab_5,
+    tab_6,
+    tab_7,
+    tab_8,
+    tab_9,
+    pane_vsplit,
+    pane_split,
+    pane_left,
+    pane_down,
+    pane_up,
+    pane_right,
+    pane_next,
+    pane_prev,
+    pane_only,
+    pane_equalize,
 };
 
-fn plainKey(key: Key, n: u32, counted: bool) ?Action {
-    return switch (key.char) {
-        'j' => .{ .scroll_down = n },
-        'k' => .{ .scroll_up = n },
-        'h' => .{ .scroll_left = n },
-        'l' => .{ .scroll_right = n },
-        ' ' => if (key.shift) .{ .screen_up = n } else .{ .screen_down = n },
-        'J', ']' => .{ .next_page = n },
-        'K', '[' => .{ .prev_page = n },
-        'G' => if (counted) .{ .goto_page = n } else .last_page,
-        '+', '=' => .{ .zoom_in = n },
-        '-' => .{ .zoom_out = n },
-        's' => .fit_width,
-        'a' => .fit_page,
-        '/' => .search,
-        'n' => .{ .search_next = n },
-        'N' => .{ .search_prev = n },
-        ':' => .command,
-        't' => .toggle_outline,
-        'i' => .toggle_recolor,
-        'F' => .toggle_fullscreen,
-        'b' => .toggle_chrome,
-        'o' => .open_file,
-        'R' => .reload,
-        '?' => .help,
-        'q' => .close_pane,
-        'v' => .visual,
-        'c' => .add_note,
-        'T' => .add_text,
-        'D' => .draw,
-        'A' => .toggle_annotations,
-        'd' => .delete_annot,
-        'e' => .edit_annot,
-        'u' => .{ .undo = n },
-        else => null,
+/// Default keys of each action, separated by spaces.
+pub fn defaultKeys(id: Id) []const u8 {
+    return switch (id) {
+        .scroll_down => "j <Down>",
+        .scroll_up => "k <Up>",
+        .scroll_left => "h <Left>",
+        .scroll_right => "l <Right>",
+        .half_down => "<C-d>",
+        .half_up => "<C-u>",
+        .screen_down => "<Space> <PageDown> <C-f>",
+        .screen_up => "<S-Space> <PageUp> <C-b>",
+        .next_page => "J ]",
+        .prev_page => "K [",
+        .first_page => "gg <Home>",
+        .last_page => "G <End>",
+        .zoom_in => "+ = <C-=> <C-+>",
+        .zoom_out => "- <C-->",
+        .zoom_reset => "<C-0>",
+        .fit_width => "s",
+        .fit_page => "a",
+        .search => "/",
+        .search_next => "n",
+        .search_prev => "N",
+        .command => ":",
+        .outline => "t <Tab> <F9>",
+        .annotations => "A",
+        .night => "i",
+        .fullscreen => "F <F11>",
+        .chrome => "b",
+        .open => "o <C-o>",
+        .reload => "R",
+        .help => "? <F1>",
+        .close_pane => "q <C-w>q <C-w>c",
+        .quit => "<C-q>",
+        .escape => "<Esc>",
+        .visual => "v",
+        .add_note => "c",
+        .add_text => "T",
+        .draw => "D",
+        .delete => "d <Del>",
+        .edit => "e",
+        .undo => "u <C-z>",
+        .redo => "<C-r> <C-S-z>",
+        .write => "<C-s>",
+        .tab_new => "<C-t>",
+        .tab_next => "gt <C-PageDown>",
+        .tab_prev => "gT <C-PageUp>",
+        .tab_1 => "<C-1>",
+        .tab_2 => "<C-2>",
+        .tab_3 => "<C-3>",
+        .tab_4 => "<C-4>",
+        .tab_5 => "<C-5>",
+        .tab_6 => "<C-6>",
+        .tab_7 => "<C-7>",
+        .tab_8 => "<C-8>",
+        .tab_9 => "<C-9>",
+        .pane_vsplit => "<C-w>v",
+        .pane_split => "<C-w>s <C-w>S",
+        .pane_left => "<C-w>h <C-w><Left>",
+        .pane_down => "<C-w>j <C-w><Down>",
+        .pane_up => "<C-w>k <C-w><Up>",
+        .pane_right => "<C-w>l <C-w><Right>",
+        .pane_next => "<C-w>w",
+        .pane_prev => "<C-w>W <C-w>p",
+        .pane_only => "<C-w>o",
+        .pane_equalize => "<C-w>=",
     };
 }
 
-/// The key after Ctrl-w. Ctrl may be held, as in Vim (Ctrl-w Ctrl-v).
-fn paneKey(key: Key) ?PaneOp {
-    return switch (key.special) {
-        .left => .left,
-        .down => .down,
-        .up => .up,
-        .right => .right,
-        .none => switch (key.char) {
-            'v' => .vsplit,
-            's', 'S' => .split,
-            'h' => .left,
-            'j' => .down,
-            'k' => .up,
-            'l' => .right,
-            'w' => .next,
-            'W', 'p' => .prev,
-            'q', 'c' => .close,
-            'o' => .only,
-            '=' => .equalize,
-            else => null,
-        },
-        else => null,
+/// The action of a binding, given the count typed before it.
+pub fn toAction(id: Id, n: u32, counted: bool) Action {
+    return switch (id) {
+        .scroll_down => .{ .scroll_down = n },
+        .scroll_up => .{ .scroll_up = n },
+        .scroll_left => .{ .scroll_left = n },
+        .scroll_right => .{ .scroll_right = n },
+        .half_down => .{ .half_down = n },
+        .half_up => .{ .half_up = n },
+        .screen_down => .{ .screen_down = n },
+        .screen_up => .{ .screen_up = n },
+        .next_page => .{ .next_page = n },
+        .prev_page => .{ .prev_page = n },
+        .first_page => if (counted) .{ .goto_page = n } else .first_page,
+        .last_page => if (counted) .{ .goto_page = n } else .last_page,
+        .zoom_in => .{ .zoom_in = n },
+        .zoom_out => .{ .zoom_out = n },
+        .zoom_reset => .zoom_reset,
+        .fit_width => .fit_width,
+        .fit_page => .fit_page,
+        .search => .search,
+        .search_next => .{ .search_next = n },
+        .search_prev => .{ .search_prev = n },
+        .command => .command,
+        .outline => .toggle_outline,
+        .annotations => .toggle_annotations,
+        .night => .toggle_recolor,
+        .fullscreen => .toggle_fullscreen,
+        .chrome => .toggle_chrome,
+        .open => .open_file,
+        .reload => .reload,
+        .help => .help,
+        .close_pane => .close_pane,
+        .quit => .quit,
+        .escape => .escape,
+        .visual => .visual,
+        .add_note => .add_note,
+        .add_text => .add_text,
+        .draw => .draw,
+        .delete => .delete_annot,
+        .edit => .edit_annot,
+        .undo => .{ .undo = n },
+        .redo => .{ .redo = n },
+        .write => .write,
+        .tab_new => .tab_new,
+        // As in Vim, a count goes to that tab.
+        .tab_next => if (counted) .{ .tab_goto = n } else .{ .tab_next = 1 },
+        .tab_prev => .{ .tab_prev = n },
+        .tab_1, .tab_2, .tab_3, .tab_4, .tab_5, .tab_6, .tab_7, .tab_8, .tab_9 => .{ .tab_goto = @intFromEnum(id) - @intFromEnum(Id.tab_1) + 1 },
+        .pane_vsplit => .{ .pane = .vsplit },
+        .pane_split => .{ .pane = .split },
+        .pane_left => .{ .pane = .left },
+        .pane_down => .{ .pane = .down },
+        .pane_up => .{ .pane = .up },
+        .pane_right => .{ .pane = .right },
+        .pane_next => .{ .pane = .next },
+        .pane_prev => .{ .pane = .prev },
+        .pane_only => .{ .pane = .only },
+        .pane_equalize => .{ .pane = .equalize },
     };
 }
 
@@ -259,38 +299,507 @@ pub const VisualAction = union(enum) {
     cancel,
 };
 
-pub fn visualKey(key: Key) ?VisualAction {
-    if (key.ctrl) return if (key.char == 'c' or key.char == '[') .cancel else null;
-    return switch (key.special) {
+/// Visual mode actions that keys can be bound to.
+pub const VisualId = enum {
+    left,
+    right,
+    up,
+    down,
+    word_next,
+    word_prev,
+    word_end,
+    line_start,
+    line_end,
+    swap,
+    color_1,
+    color_2,
+    color_3,
+    color_4,
+    color_5,
+    color_6,
+    highlight,
+    underline,
+    strikeout,
+    highlight_note,
+    copy,
+    cancel,
+};
+
+pub fn defaultVisualKeys(id: VisualId) []const u8 {
+    return switch (id) {
+        .left => "h <Left>",
+        .right => "l <Right>",
+        .up => "k <Up>",
+        .down => "j <Down>",
+        .word_next => "w",
+        .word_prev => "b",
+        .word_end => "e",
+        .line_start => "0 ^ <Home>",
+        .line_end => "$ <End>",
+        .swap => "o",
+        .color_1 => "1",
+        .color_2 => "2",
+        .color_3 => "3",
+        .color_4 => "4",
+        .color_5 => "5",
+        .color_6 => "6",
+        .highlight => "a <CR>",
+        .underline => "u",
+        .strikeout => "x s",
+        .highlight_note => "n",
+        .copy => "y",
+        .cancel => "<Esc> v q <C-c> <C-[>",
+    };
+}
+
+fn toVisual(id: VisualId) VisualAction {
+    return switch (id) {
         .left => .{ .move = .left },
         .right => .{ .move = .right },
         .up => .{ .move = .up },
         .down => .{ .move = .down },
-        .home => .{ .move = .line_start },
-        .end => .{ .move = .line_end },
-        .escape => .cancel,
-        .none => switch (key.char) {
-            'h' => .{ .move = .left },
-            'l' => .{ .move = .right },
-            'k' => .{ .move = .up },
-            'j' => .{ .move = .down },
-            'w' => .{ .move = .word_next },
-            'b' => .{ .move = .word_prev },
-            'e' => .{ .move = .word_end },
-            '0', '^' => .{ .move = .line_start },
-            '$' => .{ .move = .line_end },
-            'o' => .swap,
-            '1'...'6' => .{ .color = @intCast(key.char - '1') },
-            'a', '\r', '\n' => .{ .annotate = .highlight },
-            'u' => .{ .annotate = .underline },
-            'x', 's' => .{ .annotate = .strikeout },
-            'n' => .annotate_note,
-            'y' => .copy,
-            'v', 'q' => .cancel,
-            else => null,
+        .word_next => .{ .move = .word_next },
+        .word_prev => .{ .move = .word_prev },
+        .word_end => .{ .move = .word_end },
+        .line_start => .{ .move = .line_start },
+        .line_end => .{ .move = .line_end },
+        .swap => .swap,
+        .color_1, .color_2, .color_3, .color_4, .color_5, .color_6 => .{ .color = @intCast(@intFromEnum(id) - @intFromEnum(VisualId.color_1)) },
+        .highlight => .{ .annotate = .highlight },
+        .underline => .{ .annotate = .underline },
+        .strikeout => .{ .annotate = .strikeout },
+        .highlight_note => .annotate_note,
+        .copy => .copy,
+        .cancel => .cancel,
+    };
+}
+
+// ----- key sequences -----
+
+pub const max_seq = 4;
+
+pub const Seq = struct {
+    keys: [max_seq]Key = @splat(.{}),
+    len: u8 = 0,
+
+    pub fn slice(self: *const Seq) []const Key {
+        return self.keys[0..self.len];
+    }
+
+    pub fn eql(a: Seq, b: Seq) bool {
+        if (a.len != b.len) return false;
+        for (a.keys[0..a.len], b.keys[0..b.len]) |x, y| if (!std.meta.eql(x, y)) return false;
+        return true;
+    }
+
+    /// a is shorter than b and b starts with a.
+    pub fn prefixOf(a: Seq, b: Seq) bool {
+        if (a.len >= b.len) return false;
+        for (a.keys[0..a.len], b.keys[0..a.len]) |x, y| if (!std.meta.eql(x, y)) return false;
+        return true;
+    }
+};
+
+pub fn Binding(comptime I: type) type {
+    return struct { seq: Seq, id: I };
+}
+
+pub const NormalBinding = Binding(Id);
+pub const VisualBinding = Binding(VisualId);
+
+pub const ParseError = error{ Empty, BadKey, TooLong };
+
+const names = [_]struct { name: []const u8, key: Key }{
+    .{ .name = "space", .key = .{ .char = ' ' } },
+    .{ .name = "tab", .key = .{ .special = .tab } },
+    .{ .name = "esc", .key = .{ .special = .escape } },
+    .{ .name = "escape", .key = .{ .special = .escape } },
+    .{ .name = "cr", .key = .{ .char = '\r' } },
+    .{ .name = "enter", .key = .{ .char = '\r' } },
+    .{ .name = "return", .key = .{ .char = '\r' } },
+    .{ .name = "bs", .key = .{ .char = 8 } },
+    .{ .name = "backspace", .key = .{ .char = 8 } },
+    .{ .name = "del", .key = .{ .special = .delete } },
+    .{ .name = "delete", .key = .{ .special = .delete } },
+    .{ .name = "up", .key = .{ .special = .up } },
+    .{ .name = "down", .key = .{ .special = .down } },
+    .{ .name = "left", .key = .{ .special = .left } },
+    .{ .name = "right", .key = .{ .special = .right } },
+    .{ .name = "pageup", .key = .{ .special = .page_up } },
+    .{ .name = "pagedown", .key = .{ .special = .page_down } },
+    .{ .name = "home", .key = .{ .special = .home } },
+    .{ .name = "end", .key = .{ .special = .end } },
+    .{ .name = "lt", .key = .{ .char = '<' } },
+    .{ .name = "gt", .key = .{ .char = '>' } },
+    .{ .name = "bar", .key = .{ .char = '|' } },
+    .{ .name = "bslash", .key = .{ .char = '\\' } },
+};
+
+fn lowerAscii(ch: u21) u21 {
+    return if (ch >= 'A' and ch <= 'Z') ch + 32 else ch;
+}
+
+fn upperAscii(ch: u21) u21 {
+    return if (ch >= 'a' and ch <= 'z') ch - 32 else ch;
+}
+
+/// The key inside angle brackets, such as "C-d", "S-Space" or "F5".
+fn parseAngle(body: []const u8) ParseError!Key {
+    var rest = body;
+    var ctrl = false;
+    var shift = false;
+    while (rest.len > 2 and rest[1] == '-') {
+        switch (rest[0]) {
+            'c', 'C' => ctrl = true,
+            's', 'S' => shift = true,
+            else => return error.BadKey,
+        }
+        rest = rest[2..];
+    }
+    var key: Key = blk: {
+        const n = std.unicode.utf8ByteSequenceLength(rest[0]) catch return error.BadKey;
+        if (n == rest.len) break :blk .{ .char = std.unicode.utf8Decode(rest) catch return error.BadKey };
+        if (rest.len >= 2 and rest.len <= 3 and (rest[0] == 'f' or rest[0] == 'F')) {
+            const num = std.fmt.parseInt(u8, rest[1..], 10) catch return error.BadKey;
+            if (num < 1 or num > 12) return error.BadKey;
+            break :blk .{ .special = @enumFromInt(@intFromEnum(Special.f1) + num - 1) };
+        }
+        for (names) |e| if (std.ascii.eqlIgnoreCase(e.name, rest)) break :blk e.key;
+        return error.BadKey;
+    };
+    key.ctrl = ctrl;
+    if (shift and key.special == .none and key.char < 128 and std.ascii.isAlphabetic(@intCast(key.char))) {
+        key.char = upperAscii(key.char);
+    } else key.shift = shift;
+    return key;
+}
+
+/// Parse one binding in Vim notation, such as "gg", "<C-w>v" or "<S-Tab>".
+pub fn parseSeq(tok: []const u8) ParseError!Seq {
+    var seq: Seq = .{};
+    var i: usize = 0;
+    while (i < tok.len) {
+        if (seq.len == max_seq) return error.TooLong;
+        var key: Key = .{};
+        const close = if (tok[i] == '<') std.mem.indexOfScalarPos(u8, tok, i + 1, '>') else null;
+        if (close != null and close.? > i + 1) {
+            key = try parseAngle(tok[i + 1 .. close.?]);
+            i = close.? + 1;
+        } else {
+            const n = std.unicode.utf8ByteSequenceLength(tok[i]) catch return error.BadKey;
+            if (i + n > tok.len) return error.BadKey;
+            key.char = std.unicode.utf8Decode(tok[i .. i + n]) catch return error.BadKey;
+            if (key.char < ' ') return error.BadKey;
+            i += n;
+        }
+        seq.keys[seq.len] = key;
+        seq.len += 1;
+    }
+    if (seq.len == 0) return error.Empty;
+    return seq;
+}
+
+fn countDefaults(comptime I: type, comptime keysOf: fn (I) []const u8) usize {
+    var n: usize = 0;
+    for (std.enums.values(I)) |id| {
+        var it = std.mem.tokenizeScalar(u8, keysOf(id), ' ');
+        while (it.next()) |_| n += 1;
+    }
+    return n;
+}
+
+fn buildDefaults(comptime I: type, comptime keysOf: fn (I) []const u8) [countDefaults(I, keysOf)]Binding(I) {
+    @setEvalBranchQuota(200_000);
+    var out: [countDefaults(I, keysOf)]Binding(I) = undefined;
+    var k: usize = 0;
+    for (std.enums.values(I)) |id| {
+        var it = std.mem.tokenizeScalar(u8, keysOf(id), ' ');
+        while (it.next()) |tok| {
+            out[k] = .{ .seq = parseSeq(tok) catch @compileError("bad default key " ++ tok), .id = id };
+            k += 1;
+        }
+    }
+    return out;
+}
+
+const default_normal_array = blk: {
+    @setEvalBranchQuota(200_000);
+    break :blk buildDefaults(Id, defaultKeys);
+};
+const default_visual_array = blk: {
+    @setEvalBranchQuota(200_000);
+    break :blk buildDefaults(VisualId, defaultVisualKeys);
+};
+pub const default_normal: []const NormalBinding = &default_normal_array;
+pub const default_visual: []const VisualBinding = &default_visual_array;
+
+/// Bindings in effect; the config file replaces them.
+pub var normal_bindings: []const NormalBinding = default_normal;
+pub var visual_bindings: []const VisualBinding = default_visual;
+
+/// The name of an action in the config file: "scroll-down".
+pub fn idName(id: anytype, buf: []u8) []const u8 {
+    const tag = @tagName(id);
+    const n = @min(tag.len, buf.len);
+    for (tag[0..n], buf[0..n]) |ch, *o| o.* = if (ch == '_') '-' else ch;
+    return buf[0..n];
+}
+
+pub fn parseId(comptime I: type, name: []const u8) ?I {
+    var buf: [32]u8 = undefined;
+    if (name.len > buf.len) return null;
+    for (name, buf[0..name.len]) |ch, *o| o.* = if (ch == '-') '_' else ch;
+    return std.meta.stringToEnum(I, buf[0..name.len]);
+}
+
+// ----- matching -----
+
+/// Shift with a lowercase letter types the uppercase one.
+fn normalize(key: Key) Key {
+    var k = key;
+    if (k.shift and k.special == .none and k.char >= 'a' and k.char <= 'z') k.char = upperAscii(k.char);
+    return k;
+}
+
+fn keyMatches(spec: Key, ev: Key, ctrl_optional: bool) bool {
+    if (spec.special != ev.special) return false;
+    if (spec.special == .none and spec.char != ev.char) return false;
+    if (spec.ctrl != ev.ctrl and !(ctrl_optional and !spec.ctrl)) return false;
+    if (spec.shift) return ev.shift;
+    if (spec.special != .none or spec.char == ' ') return !ev.shift;
+    return true;
+}
+
+const Match = enum { none, prefix, exact };
+
+/// relax: as in Vim, Ctrl may stay held for the rest of a sequence that
+/// starts with a Ctrl key (Ctrl-w Ctrl-v).
+fn matchSeq(spec: []const Key, typed: []const Key, relax: bool) Match {
+    if (typed.len > spec.len) return .none;
+    const relax_rest = relax and spec[0].ctrl;
+    for (typed, 0..) |k, i| if (!keyMatches(spec[i], k, i > 0 and relax_rest)) return .none;
+    return if (typed.len == spec.len) .exact else .prefix;
+}
+
+fn Lookup(comptime I: type) type {
+    return struct { exact: ?I = null, prefix: bool = false };
+}
+
+fn lookup(comptime I: type, bindings: []const Binding(I), typed: []const Key) Lookup(I) {
+    var r: Lookup(I) = .{};
+    for (bindings) |*b| switch (matchSeq(b.seq.slice(), typed, false)) {
+        .exact => return .{ .exact = b.id },
+        .prefix => r.prefix = true,
+        .none => {},
+    };
+    for (bindings) |*b| switch (matchSeq(b.seq.slice(), typed, true)) {
+        .exact => if (r.exact == null) {
+            r.exact = b.id;
         },
+        .prefix => r.prefix = true,
+        .none => {},
+    };
+    return r;
+}
+
+pub const Keymap = struct {
+    count: u32 = 0,
+    typed: [max_seq]Key = undefined,
+    len: u8 = 0,
+
+    pub fn reset(self: *Keymap) void {
+        self.* = .{};
+    }
+
+    pub fn isPending(self: Keymap) bool {
+        return self.count > 0 or self.len > 0;
+    }
+
+    /// Text of the pending prefix, e.g. "12g" or "Ctrl-w".
+    pub fn describe(self: *const Keymap, buf: []u8) []const u8 {
+        var w: std.Io.Writer = .fixed(buf);
+        if (self.count > 0) w.print("{d}", .{self.count}) catch {};
+        writeKeys(&w, self.typed[0..self.len], .human) catch {};
+        return w.buffered();
+    }
+
+    /// Feed one key press. Returns an action once a binding is complete.
+    pub fn feed(self: *Keymap, raw: Key) ?Action {
+        const key = normalize(raw);
+        const plain = !key.ctrl and key.special == .none;
+        if (self.len == 0 and plain and key.char >= '0' and key.char <= '9' and (key.char != '0' or self.count > 0)) {
+            self.count = @min(self.count * 10 + @as(u32, @intCast(key.char - '0')), 999_999);
+            return null;
+        }
+        self.typed[self.len] = key;
+        self.len += 1;
+        const r = lookup(Id, normal_bindings, self.typed[0..self.len]);
+        if (r.exact) |id| {
+            const counted = self.count > 0;
+            const n: u32 = if (counted) self.count else 1;
+            self.reset();
+            return toAction(id, n, counted);
+        }
+        if (r.prefix and self.len < max_seq) return null;
+        self.reset();
+        return null;
+    }
+};
+
+pub fn visualKey(key: Key) ?VisualAction {
+    const one = [1]Key{normalize(key)};
+    const id = lookup(VisualId, visual_bindings, &one).exact orelse return null;
+    return toVisual(id);
+}
+
+// ----- writing keys -----
+
+pub const Style = enum {
+    /// Vim notation, as in the config file: <C-w>v.
+    vim,
+    /// For people: Ctrl-w v.
+    human,
+    /// GTK accelerators for AdwShortcutLabel: <ctrl>w+v.
+    gtk,
+};
+
+const gtk_names = [_]struct { ch: u8, name: []const u8 }{
+    .{ .ch = ' ', .name = "space" },
+    .{ .ch = '!', .name = "exclam" },
+    .{ .ch = '"', .name = "quotedbl" },
+    .{ .ch = '#', .name = "numbersign" },
+    .{ .ch = '$', .name = "dollar" },
+    .{ .ch = '%', .name = "percent" },
+    .{ .ch = '&', .name = "ampersand" },
+    .{ .ch = '\'', .name = "apostrophe" },
+    .{ .ch = '(', .name = "parenleft" },
+    .{ .ch = ')', .name = "parenright" },
+    .{ .ch = '*', .name = "asterisk" },
+    .{ .ch = '+', .name = "plus" },
+    .{ .ch = ',', .name = "comma" },
+    .{ .ch = '-', .name = "minus" },
+    .{ .ch = '.', .name = "period" },
+    .{ .ch = '/', .name = "slash" },
+    .{ .ch = ':', .name = "colon" },
+    .{ .ch = ';', .name = "semicolon" },
+    .{ .ch = '<', .name = "less" },
+    .{ .ch = '=', .name = "equal" },
+    .{ .ch = '>', .name = "greater" },
+    .{ .ch = '?', .name = "question" },
+    .{ .ch = '@', .name = "at" },
+    .{ .ch = '[', .name = "bracketleft" },
+    .{ .ch = '\\', .name = "backslash" },
+    .{ .ch = ']', .name = "bracketright" },
+    .{ .ch = '^', .name = "asciicircum" },
+    .{ .ch = '_', .name = "underscore" },
+    .{ .ch = 0x60, .name = "grave" },
+    .{ .ch = '{', .name = "braceleft" },
+    .{ .ch = '|', .name = "bar" },
+    .{ .ch = '}', .name = "braceright" },
+    .{ .ch = '~', .name = "asciitilde" },
+};
+
+fn specialName(s: Special, style: Style) []const u8 {
+    return switch (s) {
+        .none => "",
+        .up => "Up",
+        .down => "Down",
+        .left => "Left",
+        .right => "Right",
+        .page_up => switch (style) {
+            .vim => "PageUp",
+            .human => "PgUp",
+            .gtk => "Page_Up",
+        },
+        .page_down => switch (style) {
+            .vim => "PageDown",
+            .human => "PgDn",
+            .gtk => "Page_Down",
+        },
+        .home => "Home",
+        .end => "End",
+        .escape => if (style == .gtk) "Escape" else "Esc",
+        .tab => "Tab",
+        .delete => if (style == .gtk) "Delete" else "Del",
+        .f1 => "F1",
+        .f2 => "F2",
+        .f3 => "F3",
+        .f4 => "F4",
+        .f5 => "F5",
+        .f6 => "F6",
+        .f7 => "F7",
+        .f8 => "F8",
+        .f9 => "F9",
+        .f10 => "F10",
+        .f11 => "F11",
+        .f12 => "F12",
+    };
+}
+
+fn writeChar(w: *std.Io.Writer, ch: u21) std.Io.Writer.Error!void {
+    var enc: [4]u8 = undefined;
+    const n = std.unicode.utf8Encode(ch, &enc) catch return;
+    try w.writeAll(enc[0..n]);
+}
+
+pub fn writeKey(w: *std.Io.Writer, key: Key, style: Style) std.Io.Writer.Error!void {
+    const named: ?[]const u8 = if (key.special != .none) specialName(key.special, style) else switch (key.char) {
+        ' ' => if (style == .gtk) "space" else "Space",
+        '\r' => switch (style) {
+            .vim => "CR",
+            .human => "Enter",
+            .gtk => "Return",
+        },
+        8 => if (style == .gtk) "BackSpace" else "BS",
         else => null,
     };
+    switch (style) {
+        .vim => {
+            const plain = !key.ctrl and !key.shift;
+            if (plain and named == null) {
+                if (key.char == '<') return w.writeAll("<lt>");
+                return writeChar(w, key.char);
+            }
+            try w.writeAll("<");
+            if (key.ctrl) try w.writeAll("C-");
+            if (key.shift) try w.writeAll("S-");
+            if (named) |n| try w.writeAll(n) else if (key.char == '>') try w.writeAll("gt") else try writeChar(w, key.char);
+            try w.writeAll(">");
+        },
+        .human => {
+            if (key.ctrl) try w.writeAll("Ctrl-");
+            if (key.shift) try w.writeAll("Shift-");
+            if (named) |n| try w.writeAll(n) else try writeChar(w, key.char);
+        },
+        .gtk => {
+            if (key.ctrl) try w.writeAll("<ctrl>");
+            const upper = key.special == .none and key.char >= 'A' and key.char <= 'Z';
+            if (key.shift or upper) try w.writeAll("<shift>");
+            if (named) |n| return w.writeAll(n);
+            if (upper) return writeChar(w, lowerAscii(key.char));
+            if (key.char < 128) for (gtk_names) |e| if (e.ch == key.char) return w.writeAll(e.name);
+            if (key.char < 128) return writeChar(w, key.char);
+            try w.print("U{X:0>4}", .{key.char});
+        },
+    }
+}
+
+pub fn writeKeys(w: *std.Io.Writer, keys: []const Key, style: Style) std.Io.Writer.Error!void {
+    for (keys, 0..) |k, i| {
+        if (i > 0) switch (style) {
+            .vim => {},
+            .human => if (keys[i - 1].ctrl or keys[i - 1].special != .none or k.ctrl or k.special != .none) try w.writeAll(" "),
+            .gtk => try w.writeAll("+"),
+        };
+        try writeKey(w, k, style);
+    }
+}
+
+/// A binding written in a style; returns "" when buf is too small.
+pub fn formatSeq(seq: Seq, style: Style, buf: []u8) []const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    writeKeys(&w, seq.slice(), style) catch return "";
+    return w.buffered();
 }
 
 const testing = std.testing;
@@ -380,4 +889,48 @@ test "tab and pane keys" {
     _ = km.feed(.{ .char = 'w', .ctrl = true });
     try testing.expectEqual(@as(?Action, null), km.feed(.{ .char = 'x' }));
     try testing.expect(!km.isPending());
+}
+
+test "vim notation" {
+    const s = try parseSeq("<C-w>v");
+    try testing.expectEqual(@as(u8, 2), s.len);
+    try testing.expect(s.keys[0].ctrl and s.keys[0].char == 'w');
+    try testing.expectEqual(@as(u21, 'Z'), (try parseSeq("<C-S-z>")).keys[0].char);
+    try testing.expect((try parseSeq("<S-Space>")).keys[0].shift);
+    try testing.expectEqual(Special.f5, (try parseSeq("<F5>")).keys[0].special);
+    try testing.expectEqual(@as(u21, '<'), (try parseSeq("<")).keys[0].char);
+    try testing.expectEqual(@as(u21, '-'), (try parseSeq("<C-->")).keys[0].char);
+    try testing.expectError(error.BadKey, parseSeq("<Foo>"));
+    try testing.expectError(error.BadKey, parseSeq("<A-x>"));
+    try testing.expectError(error.TooLong, parseSeq("abcde"));
+    var buf: [32]u8 = undefined;
+    for ([_][]const u8{ "<C-w>v", "gg", "<S-Space>", "<lt>", "<C-PageDown>", "<CR>", "J" }) |t| {
+        try testing.expectEqualStrings(t, formatSeq(try parseSeq(t), .vim, &buf));
+    }
+    try testing.expectEqualStrings("<ctrl>w+v", formatSeq(try parseSeq("<C-w>v"), .gtk, &buf));
+    try testing.expectEqualStrings("<shift>j", formatSeq(try parseSeq("J"), .gtk, &buf));
+    try testing.expectEqualStrings("bracketright", formatSeq(try parseSeq("]"), .gtk, &buf));
+    try testing.expectEqualStrings("Ctrl-w v", formatSeq(try parseSeq("<C-w>v"), .human, &buf));
+    try testing.expectEqual(Id.scroll_down, parseId(Id, "scroll-down").?);
+    try testing.expectEqualStrings("tab-next", idName(Id.tab_next, &buf));
+}
+
+test "custom bindings" {
+    const custom = [_]NormalBinding{
+        .{ .seq = try parseSeq("x"), .id = .next_page },
+        .{ .seq = try parseSeq("<S-Down>"), .id = .last_page },
+        .{ .seq = try parseSeq(",t"), .id = .night },
+    };
+    normal_bindings = &custom;
+    defer normal_bindings = default_normal;
+    var km: Keymap = .{};
+    try testing.expectEqual(Action{ .next_page = 3 }, feedAll(&km, "3x").?);
+    try testing.expectEqual(@as(?Action, null), km.feed(.{ .char = 'j' }));
+    try testing.expectEqual(@as(?Action, null), km.feed(.{ .special = .down }));
+    try testing.expectEqual(Action.last_page, km.feed(.{ .special = .down, .shift = true }).?);
+    try testing.expectEqual(Action.toggle_recolor, feedAll(&km, ",t").?);
+    // Shift with a lowercase letter counts as the uppercase letter.
+    normal_bindings = default_normal;
+    try testing.expectEqual(Action{ .next_page = 1 }, km.feed(.{ .char = 'j', .shift = true }).?);
+    try testing.expectEqual(Action{ .redo = 1 }, km.feed(.{ .char = 'z', .ctrl = true, .shift = true }).?);
 }

@@ -13,6 +13,7 @@ A keyboard-driven PDF reader written in Zig, on GTK4, libadwaita and Poppler.
 - Annotations: highlight, underline, strike out, sticky notes, text boxes and freehand ink, in six colors, with undo and redo. See [Annotations](#annotations).
 - Night mode that recolors pages to light ink on dark paper and keeps images readable.
 - Remembers page, scroll offset, zoom and fit for each file. Remembers night mode globally.
+- A config file for colors, night-mode paper, view and annotation defaults and key bindings, applied live. See [Configuration](#configuration).
 - Follows the system light/dark style and accent color. Supports drag-and-drop and opening files with a file dialog.
 
 ## Requirements
@@ -158,6 +159,43 @@ embedded, so other PDF viewers show the same font and line breaks. If that
 step fails (for example in an encrypted PDF), Folio says so; the boxes are
 still saved, and other viewers draw them in a standard font.
 
+## Configuration
+
+Folio reads `~/.config/folio/config.ini`. Set `FOLIO_CONFIG` to use another
+file. Run `:config` to open the file in your editor; Folio first writes a
+template that lists every setting, with its default, commented out.
+
+Folio watches the file and applies changes to all windows when you save
+it. `:config reload` reloads it by hand. Errors show as a toast with the
+line number, and the rest of the file still applies.
+
+| Section | Settings |
+| --- | --- |
+| `[view]` | theme, fit, zoom, smooth scrolling, scroll and zoom steps, page gap and margin, hint characters |
+| `[colors]` | page background (light and dark), search matches, the current match, the selection, hints |
+| `[night]` | night mode at start (remember, on, off), paper and ink colors, highlight opacity |
+| `[annotations]` | the six palette colors, the default color, highlight opacity |
+| `[text]` | text box font, size, color and box style |
+| `[keys]`, `[visual-keys]` | key bindings, in vim notation |
+
+Colors are `#rrggbb`. A color can also be `accent`, and can take an opacity
+such as `#ffd600 38%`. A binding replaces all default keys of its action.
+An empty value unbinds the action. A key you bind moves from the action it
+had before.
+
+    [night]
+    start = on
+    paper = #f4ecd8
+    ink = #3b3024
+
+    [colors]
+    background-dark = #101010
+
+    [keys]
+    next-page = <C-n> J
+    close-pane = <C-w>q
+    search = / <C-f>
+
 ## Commands
 
 Type ":" and then a command. Unique prefixes work, and Tab completes.
@@ -169,7 +207,7 @@ Type ":" and then a command. Unique prefixes work, and Tab completes.
     :tabnew [path]    :tabclose        :split [path]    :vsplit [path]
     :close            :only
     :write [path]     :annotations     :color yellow|green|blue|pink|orange|purple
-    :draw             :font [family]
+    :draw             :font [family]   :config [edit|reload]
 
 ## Layout
 
@@ -188,5 +226,6 @@ Type ":" and then a command. Unique prefixes work, and Tab completes.
     src/layout.zig     continuous page layout math (pure, tested)
     src/keymap.zig     key and count state machine (pure, tested)
     src/commands.zig   command-bar parser and completion (pure, tested)
+    src/config.zig     config file: parsing, defaults, template (tested)
     src/session.zig    per-file session in ~/.local/state/folio/session.ini
     src/style.css      custom styling

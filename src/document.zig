@@ -26,8 +26,8 @@ pub const Match = struct {
 };
 
 /// Night mode maps white paper to this color and black ink to night_ink.
-pub const night_paper = [3]u8{ 0x24, 0x24, 0x29 };
-pub const night_ink = [3]u8{ 0xdc, 0xdc, 0xe2 };
+pub var night_paper = [3]u8{ 0x24, 0x24, 0x29 };
+pub var night_ink = [3]u8{ 0xdc, 0xdc, 0xe2 };
 
 /// Native annotation types that Folio draws and edits itself.
 const own_annots: c.PopplerRenderAnnotsFlags = c.POPPLER_RENDER_ANNOTS_TEXT | c.POPPLER_RENDER_ANNOTS_HIGHLIGHT |

@@ -3,8 +3,8 @@
 const std = @import("std");
 
 /// Space around the document and between pages, in logical pixels.
-pub const margin: f64 = 28;
-pub const gap: f64 = 18;
+pub var margin: f64 = 28;
+pub var gap: f64 = 18;
 
 pub const Size = struct { w: f64, h: f64 };
 

@@ -9,6 +9,7 @@ const document = @import("document.zig");
 const text = @import("text.zig");
 const annotations = @import("annotations.zig");
 const freetext = @import("freetext.zig");
+const config = @import("config.zig");
 
 const Document = document.Document;
 const Match = document.Match;
@@ -21,9 +22,14 @@ const max_pixels: f64 = 16e6;
 const min_scale: f64 = 0.1;
 const max_scale: f64 = 8;
 /// Pixels moved per j/k press or wheel notch.
-const line_step: f64 = 64;
+fn lineStep() f64 {
+    return config.current.scroll_step;
+}
+
 /// One zoom step multiplies the scale by this factor.
-const zoom_step: f64 = 1.15;
+fn zoomStep() f64 {
+    return 1 + config.current.zoom_step / 100;
+}
 /// Logical pixels per point at 100% zoom (96 dpi).
 const unit_scale: f64 = 96.0 / 72.0;
 
@@ -31,6 +37,8 @@ const Cached = struct {
     surface: ?*c.cairo_surface_t = null,
     px: f64 = 0,
     recolor: bool = false,
+    /// Rendered with old night colors; still drawn until replaced.
+    stale: bool = false,
 };
 
 pub const Mode = enum { normal, hint, visual, draw };
@@ -335,7 +343,7 @@ pub const Viewer = struct {
         self.tx = x;
         self.ty = y;
         self.clampTargets();
-        if (!animate) {
+        if (!animate or !config.current.smooth_scroll) {
             self.x = self.tx;
             self.y = self.ty;
         }
@@ -370,7 +378,7 @@ pub const Viewer = struct {
     }
 
     pub fn scrollLines(self: *Viewer, dx: f64, dy: f64) void {
-        self.moveTo(self.tx + dx * line_step, self.ty + dy * line_step, true);
+        self.moveTo(self.tx + dx * lineStep(), self.ty + dy * lineStep(), true);
     }
 
     /// Scroll by a fraction of the viewport height, keeping a little overlap.
@@ -429,7 +437,7 @@ pub const Viewer = struct {
 
     pub fn zoomBy(self: *Viewer, steps: f64) void {
         self.fit = .none;
-        self.zoomAt(self.scale * std.math.pow(f64, zoom_step, steps), self.view_w / 2, self.view_h / 2);
+        self.zoomAt(self.scale * std.math.pow(f64, zoomStep(), steps), self.view_w / 2, self.view_h / 2);
     }
 
     pub fn setZoomPercent(self: *Viewer, pct: f64) void {
@@ -455,6 +463,24 @@ pub const Viewer = struct {
         self.dark = dark;
         self.accent = accent;
         c.gtk_widget_queue_draw(self.area);
+    }
+
+    /// Apply a new config: redraw, re-render night pages and, when the
+    /// page spacing changed, lay the pages out again.
+    pub fn refresh(self: *Viewer, relayout: bool) void {
+        for (self.cache) |*e| if (e.recolor) {
+            e.stale = true;
+        };
+        if (relayout and self.lay != null and self.view_w > 0) self.applyState(self.state());
+        c.gtk_widget_queue_draw(self.area);
+        self.scheduleRender();
+    }
+
+    fn setPaint(self: *const Viewer, cr: *c.cairo_t, p: config.Paint, shade: f64) void {
+        if (p.accent) {
+            const a = self.accent;
+            c.cairo_set_source_rgba(cr, a[0] * shade, a[1] * shade, a[2] * shade, p.alpha);
+        } else setRgb(cr, p.rgb, p.alpha);
     }
 
 
@@ -857,7 +883,7 @@ pub const Viewer = struct {
         defer rects.deinit(self.gpa);
         t.quads(self.gpa, sel.anchor, sel.cursor, &rects) catch return;
         for (rects.items) |r| c.cairo_rectangle(cr, left + r.x1 * s, top + r.y1 * s, (r.x2 - r.x1) * s, (r.y2 - r.y1) * s);
-        c.cairo_set_source_rgba(cr, a[0], a[1], a[2], 0.28);
+        self.setPaint(cr, config.current.selection, 1);
         c.cairo_fill(cr);
         if (self.mode != .visual) return;
         const r = t.chars[sel.cursor].rect;
@@ -871,7 +897,6 @@ pub const Viewer = struct {
         if (self.mode != .hint or page >= self.texts.len) return;
         const t = self.texts[page] orelse return;
         const s = self.scale;
-        const a = self.accent;
         const typed = self.hint_typed[0..self.hint_len];
         c.cairo_save(cr);
         c.cairo_select_font_face(cr, "monospace", c.CAIRO_FONT_SLANT_NORMAL, c.CAIRO_FONT_WEIGHT_BOLD);
@@ -888,15 +913,15 @@ pub const Viewer = struct {
             const bx = left + r.x1 * s - 3;
             const by = top + r.y1 * s - 4;
             roundedRect(cr, bx, by, ext.x_advance + 8, 16, 4);
-            c.cairo_set_source_rgba(cr, a[0] * 0.8, a[1] * 0.8, a[2] * 0.8, 0.96);
+            self.setPaint(cr, config.current.hints, 0.8);
             c.cairo_fill(cr);
             c.cairo_move_to(cr, bx + 4, by + 12);
             var head: [9]u8 = undefined;
             @memcpy(head[0..typed.len], typed);
             head[typed.len] = 0;
-            c.cairo_set_source_rgba(cr, 1, 1, 1, 0.5);
+            setRgb(cr, config.current.hint_text, 0.5);
             c.cairo_show_text(cr, &head);
-            c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
+            setRgb(cr, config.current.hint_text, 1);
             c.cairo_show_text(cr, buf[typed.len..].ptr);
         }
         c.cairo_restore(cr);
@@ -913,7 +938,7 @@ pub const Viewer = struct {
 
     fn needsRender(self: *const Viewer, i: usize) bool {
         const e = self.cache[i];
-        return e.surface == null or @abs(e.px - self.wantPx(i)) > 1e-6 or e.recolor != self.recolor;
+        return e.surface == null or e.stale or @abs(e.px - self.wantPx(i)) > 1e-6 or e.recolor != self.recolor;
     }
 
     fn scheduleRender(self: *Viewer) void {
@@ -971,7 +996,7 @@ pub const Viewer = struct {
     }
 
     fn draw(self: *Viewer, cr: *c.cairo_t) void {
-        if (self.dark) c.cairo_set_source_rgb(cr, 0.118, 0.118, 0.129) else c.cairo_set_source_rgb(cr, 0.871, 0.871, 0.886);
+        setRgb(cr, if (self.dark) config.current.background_dark else config.current.background_light, 1);
         c.cairo_paint(cr);
         const lay = self.lay orelse return;
         const s = self.scale;
@@ -1026,13 +1051,13 @@ pub const Viewer = struct {
             const h = (m.y2 - m.y1) * s + 2;
             roundedRect(cr, x, y, w, h, 2.5);
             if (self.current == k) {
-                c.cairo_set_source_rgba(cr, a[0], a[1], a[2], 0.35);
+                self.setPaint(cr, config.current.search_current, 1);
                 c.cairo_fill_preserve(cr);
                 c.cairo_set_source_rgba(cr, a[0], a[1], a[2], 0.95);
                 c.cairo_set_line_width(cr, 1.5);
                 c.cairo_stroke(cr);
             } else {
-                c.cairo_set_source_rgba(cr, 1.0, 0.84, 0.0, 0.38);
+                self.setPaint(cr, config.current.search, 1);
                 c.cairo_fill(cr);
             }
         }
@@ -1245,7 +1270,7 @@ pub const Viewer = struct {
         const wheel = c.gtk_event_controller_scroll_get_unit(ctrl) == c.GDK_SCROLL_UNIT_WHEEL;
         const mods = c.gtk_event_controller_get_current_event_state(@ptrCast(@alignCast(ctrl)));
         if (mods & c.GDK_CONTROL_MASK != 0) {
-            const f = if (wheel) std.math.pow(f64, zoom_step, -dy_in) else @exp(-dy_in * 0.01);
+            const f = if (wheel) std.math.pow(f64, zoomStep(), -dy_in) else @exp(-dy_in * 0.01);
             self.fit = .none;
             self.zoomAt(self.scale * f, self.pointer_x, self.pointer_y);
             return 1;
@@ -1256,7 +1281,7 @@ pub const Viewer = struct {
             dx = dy;
             dy = 0;
         }
-        if (wheel) self.moveTo(self.tx + dx * line_step, self.ty + dy * line_step, true) else self.moveTo(self.tx + dx, self.ty + dy, false);
+        if (wheel) self.moveTo(self.tx + dx * lineStep(), self.ty + dy * lineStep(), true) else self.moveTo(self.tx + dx, self.ty + dy, false);
         return 1;
     }
 
@@ -1494,9 +1519,9 @@ fn drawAnnot(cr: *c.cairo_t, a: annotations.Annot, left: f64, top: f64, s: f64, 
         .highlight => {
             c.cairo_save(cr);
             // Multiply keeps the text crisp on paper; night pages are dark, so blend instead.
-            if (night) setRgb(cr, a.color, 0.42) else {
+            if (night) setRgb(cr, a.color, config.current.night_highlight_opacity) else {
                 c.cairo_set_operator(cr, c.CAIRO_OPERATOR_MULTIPLY);
-                setRgb(cr, a.color, 1);
+                setRgb(cr, a.color, config.current.highlight_opacity);
             }
             for (a.rects) |r| c.cairo_rectangle(cr, left + r.x1 * s, top + r.y1 * s, (r.x2 - r.x1) * s, (r.y2 - r.y1) * s);
             c.cairo_fill(cr);

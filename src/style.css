@@ -77,12 +77,6 @@ button.swatch {
 button.swatch:hover {
   box-shadow: inset 0 0 0 2px alpha(black, 0.4);
 }
-button.swatch-yellow { background: #ffe066; }
-button.swatch-green { background: #8ce99a; }
-button.swatch-blue { background: #74c0fc; }
-button.swatch-pink { background: #faa2c1; }
-button.swatch-orange { background: #ffa94d; }
-button.swatch-purple { background: #b197fc; }
 .annot-list > row {
   border-radius: 8px;
   padding: 8px 10px;
