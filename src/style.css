@@ -104,3 +104,15 @@ button.swatch-purple { background: #b197fc; }
 .note-text {
   background: transparent;
 }
+
+/* Tabs and panes */
+.pane-ring {
+  border: 2px solid alpha(@accent_bg_color, 0.85);
+}
+.pane-chip {
+  background: alpha(black, 0.55);
+  color: white;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 0.85em;
+}

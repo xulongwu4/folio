@@ -26,6 +26,19 @@ pub const Command = union(enum) {
     /// Palette index.
     color: u8,
     draw,
+    /// Open a new tab with the file at the path, or an empty tab.
+    tabnew: ?[]const u8,
+    /// Split the pane one above the other; the new pane shows the path or the same document.
+    split: ?[]const u8,
+    /// Split the pane side by side.
+    vsplit: ?[]const u8,
+    /// Close the focused pane.
+    close,
+    /// Close all other panes of the tab.
+    only,
+    tabclose,
+    /// Close the window.
+    quitall,
     /// Known command with bad arguments; the payload is its usage text.
     usage: []const u8,
     unknown: []const u8,
@@ -50,6 +63,13 @@ pub const specs = [_]Spec{
     .{ .name = "annotations", .usage = "annotations" },
     .{ .name = "color", .usage = "color yellow|green|blue|pink|orange|purple" },
     .{ .name = "draw", .usage = "draw" },
+    .{ .name = "tabnew", .usage = "tabnew [path]" },
+    .{ .name = "tabclose", .usage = "tabclose" },
+    .{ .name = "split", .usage = "split [path]" },
+    .{ .name = "vsplit", .usage = "vsplit [path]" },
+    .{ .name = "close", .usage = "close" },
+    .{ .name = "only", .usage = "only" },
+    .{ .name = "quitall", .usage = "quitall" },
 };
 
 const aliases = [_][2][]const u8{
@@ -59,6 +79,16 @@ const aliases = [_][2][]const u8{
     .{ "invert", "recolor" },
     .{ "w", "write" },
     .{ "colour", "color" },
+    .{ "o", "open" },
+    .{ "e", "open" },
+    .{ "tabe", "tabnew" },
+    .{ "tabedit", "tabnew" },
+    .{ "tabc", "tabclose" },
+    .{ "sp", "split" },
+    .{ "vs", "vsplit" },
+    .{ "clo", "close" },
+    .{ "on", "only" },
+    .{ "qa", "quitall" },
 };
 
 const eql = std.mem.eql;
@@ -116,6 +146,14 @@ pub fn parse(line: []const u8) Command {
     if (eql(u8, name, "annotations")) return .annotations;
     if (eql(u8, name, "color")) return .{ .color = @intCast(annotations.colorIndex(arg) orelse return usage) };
     if (eql(u8, name, "draw")) return .draw;
+    const path: ?[]const u8 = if (arg.len > 0) arg else null;
+    if (eql(u8, name, "tabnew")) return .{ .tabnew = path };
+    if (eql(u8, name, "split")) return .{ .split = path };
+    if (eql(u8, name, "vsplit")) return .{ .vsplit = path };
+    if (eql(u8, name, "tabclose")) return .tabclose;
+    if (eql(u8, name, "close")) return .close;
+    if (eql(u8, name, "only")) return .only;
+    if (eql(u8, name, "quitall")) return .quitall;
     unreachable;
 }
 
@@ -196,4 +234,15 @@ test "annotation commands" {
     try std.testing.expectEqual(Command{ .color = 2 }, parse("color blue"));
     try std.testing.expectEqual(Command.annotations, parse("ann"));
     try std.testing.expectEqual(Command.draw, parse("dr"));
+}
+
+test "tab and pane commands" {
+    try std.testing.expectEqualStrings("b.pdf", parse("tabnew b.pdf").tabnew.?);
+    try std.testing.expectEqual(@as(?[]const u8, null), parse("tabe").tabnew);
+    try std.testing.expectEqual(@as(?[]const u8, null), parse("vs").vsplit);
+    try std.testing.expectEqualStrings("~/x.pdf", parse("sp ~/x.pdf").split.?);
+    try std.testing.expectEqual(Command.only, parse("on"));
+    try std.testing.expectEqual(Command.close, parse("clo"));
+    try std.testing.expectEqual(Command.quitall, parse("qa"));
+    try std.testing.expectEqual(@as(?[]const u8, null), parse("o").open);
 }

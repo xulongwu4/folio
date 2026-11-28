@@ -9,6 +9,7 @@ A keyboard-driven PDF reader written in Zig, on GTK4, libadwaita and Poppler.
 - Vim-style keys, count prefixes ("12G", "5j") and a ":" command bar with completion.
 - Incremental search with smart case. Matches are highlighted and you move between them with n and N.
 - Outline (table of contents) sidebar that you can use from the keyboard.
+- Tabs, and vim-style split panes inside each tab. See [Tabs and panes](#tabs-and-panes).
 - Annotations: highlight, underline, strike out, sticky notes and freehand ink, in six colors, with undo and redo. See [Annotations](#annotations).
 - Night mode that recolors pages to light ink on dark paper and keeps images readable.
 - Remembers page, scroll offset, zoom and fit for each file. Remembers night mode globally.
@@ -50,9 +51,33 @@ Run the unit tests:
 | R | Reload |
 | ?, F1 | Keyboard shortcuts |
 | Esc | Cancel or clear the search |
-| q, Ctrl-q | Quit |
+| q | Close the pane (the tab closes with its last pane) |
+| Ctrl-q | Close the window |
 
 Most motions accept a count, for example 5j or 3n.
+
+## Tabs and panes
+
+Each tab holds one or more panes. Split a pane to see two places in the
+same document, or another document next to it. Panes that show the same
+file share the document and its annotations, so an edit in one pane shows
+in the other at once. Each pane keeps its own page, zoom and search.
+
+| Keys | Action |
+| --- | --- |
+| Ctrl-w v / Ctrl-w s | Split the pane side by side / top and bottom |
+| Ctrl-w h j k l, Ctrl-w arrows | Move to the pane in that direction |
+| Ctrl-w w / Ctrl-w W | Next / previous pane |
+| Ctrl-w q, Ctrl-w c | Close the pane |
+| Ctrl-w o | Close the other panes in the tab |
+| Ctrl-w = | Make the panes equal in size |
+| Ctrl-t | New tab |
+| gt / gT, Ctrl-PgDn / Ctrl-PgUp | Next / previous tab |
+| Ngt, Ctrl-1 to Ctrl-9 | Go to tab N |
+
+The sidebar, header and command bar follow the active pane, which has an
+accent outline when the tab is split. Running folio with a file while a
+window is open adds a tab to that window. You can drag tabs between windows.
 
 ## Annotations
 
@@ -97,14 +122,19 @@ Type ":" and then a command. Unique prefixes work, and Tab completes.
     :goto 12          :zoom 150        :fit-width   :fit-page
     :find beta        :open [path]     :reload      :outline
     :recolor          :theme system|light|dark      :fullscreen
-    :help             :quit
+    :help             :quit            :quitall
+    :tabnew [path]    :tabclose        :split [path]    :vsplit [path]
+    :close            :only
     :write [path]     :annotations     :color yellow|green|blue|pink|orange|purple
     :draw
 
 ## Layout
 
     src/main.zig       entry point and test root
-    src/app.zig        window, header bar, sidebar, command bar, key dispatch
+    src/app.zig        windows, tabs and split panes, sidebar, command bar,
+                       key dispatch
+    src/book.zig       an open document shared by panes: outline, annotations,
+                       sidecar file, export
     src/viewer.zig     page canvas: scrolling, zoom, render cache, search
     src/document.zig   Poppler wrapper: pages, outline, search, rendering, recolor,
                        annotation import and export

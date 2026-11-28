@@ -1,4 +1,5 @@
-//! Vim-style key handling: counts (12G), the g prefix (gg) and single keys.
+//! Vim-style key handling: counts (12G), the g prefix (gg), the Ctrl-w
+//! prefix for panes and single keys.
 const std = @import("std");
 const text = @import("text.zig");
 const Kind = @import("annotations.zig").Kind;
@@ -11,6 +12,23 @@ pub const Key = struct {
     special: Special = .none,
     ctrl: bool = false,
     shift: bool = false,
+};
+
+/// Pane commands of the Ctrl-w prefix.
+pub const PaneOp = enum {
+    /// Split side by side.
+    vsplit,
+    /// Split one above the other.
+    split,
+    left,
+    down,
+    up,
+    right,
+    next,
+    prev,
+    close,
+    only,
+    equalize,
 };
 
 pub const Action = union(enum) {
@@ -54,27 +72,42 @@ pub const Action = union(enum) {
     undo: u32,
     redo: u32,
     write,
+    /// Close the focused pane; closes the window with its last pane.
+    close_pane,
+    pane: PaneOp,
+    tab_new,
+    tab_next: u32,
+    tab_prev: u32,
+    /// Tab number, from 1.
+    tab_goto: u32,
 };
 
 pub const Keymap = struct {
     count: u32 = 0,
     g_prefix: bool = false,
+    w_prefix: bool = false,
 
     pub fn reset(self: *Keymap) void {
         self.* = .{};
     }
 
     pub fn isPending(self: Keymap) bool {
-        return self.count > 0 or self.g_prefix;
+        return self.count > 0 or self.g_prefix or self.w_prefix;
     }
 
-    /// Text of the pending prefix, e.g. "12g".
+    /// Text of the pending prefix, e.g. "12g" or "Ctrl-w".
     pub fn describe(self: Keymap, buf: []u8) []const u8 {
         var len: usize = 0;
         if (self.count > 0) len = (std.fmt.bufPrint(buf, "{d}", .{self.count}) catch return "").len;
         if (self.g_prefix and len < buf.len) {
             buf[len] = 'g';
             len += 1;
+        }
+        if (self.w_prefix) {
+            const w = "Ctrl-w";
+            const n = @min(w.len, buf.len - len);
+            @memcpy(buf[len..][0..n], w[0..n]);
+            len += n;
         }
         return buf[0..len];
     }
@@ -83,6 +116,10 @@ pub const Keymap = struct {
     pub fn feed(self: *Keymap, key: Key) ?Action {
         const plain = !key.ctrl and key.special == .none;
         const digit = key.char >= '0' and key.char <= '9';
+        if (self.w_prefix) {
+            self.reset();
+            return if (paneKey(key)) |op| .{ .pane = op } else null;
+        }
         if (plain and digit and !self.g_prefix and (key.char != '0' or self.count > 0)) {
             self.count = @min(self.count * 10 + (key.char - '0'), 999_999);
             return null;
@@ -92,13 +129,22 @@ pub const Keymap = struct {
         if (self.g_prefix) {
             self.reset();
             if (plain and key.char == 'g') return if (counted) .{ .goto_page = n } else .first_page;
+            if (plain and key.char == 't') return if (counted) .{ .tab_goto = n } else .{ .tab_next = 1 };
+            if (plain and key.char == 'T') return .{ .tab_prev = n };
             return null;
         }
         if (plain and key.char == 'g') {
             self.g_prefix = true;
             return null;
         }
+        if (key.ctrl and key.char == 'w') {
+            self.reset();
+            self.w_prefix = true;
+            return null;
+        }
         self.reset();
+        if (key.ctrl and key.special == .page_down) return .{ .tab_next = n };
+        if (key.ctrl and key.special == .page_up) return .{ .tab_prev = n };
         if (key.ctrl) return switch (key.char) {
             'd' => .{ .half_down = n },
             'u' => .{ .half_up = n },
@@ -112,6 +158,8 @@ pub const Keymap = struct {
             'z' => if (key.shift) .{ .redo = n } else .{ .undo = n },
             'Z' => .{ .redo = n },
             's' => .write,
+            't' => .tab_new,
+            '1'...'9' => .{ .tab_goto = key.char - '0' },
             'q' => .quit,
             else => null,
         };
@@ -159,7 +207,7 @@ fn plainKey(key: Key, n: u32, counted: bool) ?Action {
         'o' => .open_file,
         'R' => .reload,
         '?' => .help,
-        'q' => .quit,
+        'q' => .close_pane,
         'v' => .visual,
         'c' => .add_note,
         'D' => .draw,
@@ -167,6 +215,31 @@ fn plainKey(key: Key, n: u32, counted: bool) ?Action {
         'd' => .delete_annot,
         'e' => .edit_annot,
         'u' => .{ .undo = n },
+        else => null,
+    };
+}
+
+/// The key after Ctrl-w. Ctrl may be held, as in Vim (Ctrl-w Ctrl-v).
+fn paneKey(key: Key) ?PaneOp {
+    return switch (key.special) {
+        .left => .left,
+        .down => .down,
+        .up => .up,
+        .right => .right,
+        .none => switch (key.char) {
+            'v' => .vsplit,
+            's', 'S' => .split,
+            'h' => .left,
+            'j' => .down,
+            'k' => .up,
+            'l' => .right,
+            'w' => .next,
+            'W', 'p' => .prev,
+            'q', 'c' => .close,
+            'o' => .only,
+            '=' => .equalize,
+            else => null,
+        },
         else => null,
     };
 }
@@ -274,4 +347,34 @@ test "annotation keys" {
     try testing.expectEqual(VisualAction{ .annotate = .underline }, visualKey(.{ .char = 'u' }).?);
     try testing.expectEqual(VisualAction{ .annotate = .highlight }, visualKey(.{ .char = '\r' }).?);
     try testing.expectEqual(VisualAction.cancel, visualKey(.{ .special = .escape }).?);
+}
+
+test "tab and pane keys" {
+    var km: Keymap = .{};
+    try testing.expectEqual(Action{ .tab_next = 1 }, feedAll(&km, "gt").?);
+    try testing.expectEqual(Action{ .tab_goto = 3 }, feedAll(&km, "3gt").?);
+    try testing.expectEqual(Action{ .tab_prev = 2 }, feedAll(&km, "2gT").?);
+    try testing.expectEqual(Action.tab_new, km.feed(.{ .char = 't', .ctrl = true }).?);
+    try testing.expectEqual(Action{ .tab_goto = 4 }, km.feed(.{ .char = '4', .ctrl = true }).?);
+    try testing.expectEqual(Action{ .tab_next = 1 }, km.feed(.{ .special = .page_down, .ctrl = true }).?);
+    try testing.expectEqual(Action.close_pane, km.feed(.{ .char = 'q' }).?);
+    try testing.expectEqual(Action.quit, km.feed(.{ .char = 'q', .ctrl = true }).?);
+
+    try testing.expectEqual(@as(?Action, null), km.feed(.{ .char = 'w', .ctrl = true }));
+    try testing.expect(km.isPending());
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("Ctrl-w", km.describe(&buf));
+    try testing.expectEqual(Action{ .pane = .vsplit }, km.feed(.{ .char = 'v' }).?);
+    try testing.expect(!km.isPending());
+    _ = km.feed(.{ .char = 'w', .ctrl = true });
+    try testing.expectEqual(Action{ .pane = .split }, km.feed(.{ .char = 's', .ctrl = true }).?);
+    _ = km.feed(.{ .char = 'w', .ctrl = true });
+    try testing.expectEqual(Action{ .pane = .left }, km.feed(.{ .char = 'h' }).?);
+    _ = km.feed(.{ .char = 'w', .ctrl = true });
+    try testing.expectEqual(Action{ .pane = .next }, km.feed(.{ .char = 'w', .ctrl = true }).?);
+    _ = km.feed(.{ .char = 'w', .ctrl = true });
+    try testing.expectEqual(Action{ .pane = .equalize }, km.feed(.{ .char = '=' }).?);
+    _ = km.feed(.{ .char = 'w', .ctrl = true });
+    try testing.expectEqual(@as(?Action, null), km.feed(.{ .char = 'x' }));
+    try testing.expect(!km.isPending());
 }
