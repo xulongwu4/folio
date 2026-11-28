@@ -1,7 +1,9 @@
 //! Vim-style key handling: counts (12G), the g prefix (gg) and single keys.
 const std = @import("std");
+const text = @import("text.zig");
+const Kind = @import("annotations.zig").Kind;
 
-pub const Special = enum { none, up, down, left, right, page_up, page_down, home, end, escape, tab, f1, f9, f11 };
+pub const Special = enum { none, up, down, left, right, page_up, page_down, home, end, escape, tab, delete, f1, f9, f11 };
 
 pub const Key = struct {
     /// Unicode character produced by the key; 0 for non-printing keys.
@@ -43,6 +45,15 @@ pub const Action = union(enum) {
     help,
     quit,
     escape,
+    visual,
+    add_note,
+    draw,
+    toggle_annotations,
+    delete_annot,
+    edit_annot,
+    undo: u32,
+    redo: u32,
+    write,
 };
 
 pub const Keymap = struct {
@@ -97,7 +108,10 @@ pub const Keymap = struct {
             '-' => .{ .zoom_out = n },
             '0' => .zoom_reset,
             'o' => .open_file,
-            'r' => .toggle_recolor,
+            'r' => .{ .redo = n },
+            'z' => if (key.shift) .{ .redo = n } else .{ .undo = n },
+            'Z' => .{ .redo = n },
+            's' => .write,
             'q' => .quit,
             else => null,
         };
@@ -113,6 +127,7 @@ pub const Keymap = struct {
             .end => if (counted) .{ .goto_page = n } else .last_page,
             .escape => .escape,
             .tab, .f9 => .toggle_outline,
+            .delete => .delete_annot,
             .f1 => .help,
             .f11 => .toggle_fullscreen,
         };
@@ -145,6 +160,60 @@ fn plainKey(key: Key, n: u32, counted: bool) ?Action {
         'R' => .reload,
         '?' => .help,
         'q' => .quit,
+        'v' => .visual,
+        'c' => .add_note,
+        'D' => .draw,
+        'A' => .toggle_annotations,
+        'd' => .delete_annot,
+        'e' => .edit_annot,
+        'u' => .{ .undo = n },
+        else => null,
+    };
+}
+
+/// Keys of visual (text selection) mode.
+pub const VisualAction = union(enum) {
+    move: text.Motion,
+    swap,
+    /// Palette index.
+    color: u8,
+    annotate: Kind,
+    /// Highlight the selection and open its note editor.
+    annotate_note,
+    copy,
+    cancel,
+};
+
+pub fn visualKey(key: Key) ?VisualAction {
+    if (key.ctrl) return if (key.char == 'c' or key.char == '[') .cancel else null;
+    return switch (key.special) {
+        .left => .{ .move = .left },
+        .right => .{ .move = .right },
+        .up => .{ .move = .up },
+        .down => .{ .move = .down },
+        .home => .{ .move = .line_start },
+        .end => .{ .move = .line_end },
+        .escape => .cancel,
+        .none => switch (key.char) {
+            'h' => .{ .move = .left },
+            'l' => .{ .move = .right },
+            'k' => .{ .move = .up },
+            'j' => .{ .move = .down },
+            'w' => .{ .move = .word_next },
+            'b' => .{ .move = .word_prev },
+            'e' => .{ .move = .word_end },
+            '0', '^' => .{ .move = .line_start },
+            '$' => .{ .move = .line_end },
+            'o' => .swap,
+            '1'...'6' => .{ .color = @intCast(key.char - '1') },
+            'a', '\r', '\n' => .{ .annotate = .highlight },
+            'u' => .{ .annotate = .underline },
+            'x', 's' => .{ .annotate = .strikeout },
+            'n' => .annotate_note,
+            'y' => .copy,
+            'v', 'q' => .cancel,
+            else => null,
+        },
         else => null,
     };
 }
@@ -191,4 +260,18 @@ test "ctrl and special keys" {
     try testing.expectEqual(Action{ .screen_up = 1 }, km.feed(.{ .char = ' ', .shift = true }).?);
     try testing.expectEqual(Action.toggle_outline, km.feed(.{ .special = .tab }).?);
     try testing.expectEqual(Action{ .search_prev = 1 }, km.feed(.{ .char = 'N' }).?);
+}
+
+test "annotation keys" {
+    var km: Keymap = .{};
+    try testing.expectEqual(Action{ .undo = 3 }, feedAll(&km, "3u").?);
+    try testing.expectEqual(Action{ .redo = 1 }, km.feed(.{ .char = 'r', .ctrl = true }).?);
+    try testing.expectEqual(Action.write, km.feed(.{ .char = 's', .ctrl = true }).?);
+    try testing.expectEqual(Action.visual, feedAll(&km, "v").?);
+    try testing.expectEqual(Action.delete_annot, km.feed(.{ .special = .delete }).?);
+    try testing.expectEqual(VisualAction{ .move = .word_next }, visualKey(.{ .char = 'w' }).?);
+    try testing.expectEqual(VisualAction{ .color = 2 }, visualKey(.{ .char = '3' }).?);
+    try testing.expectEqual(VisualAction{ .annotate = .underline }, visualKey(.{ .char = 'u' }).?);
+    try testing.expectEqual(VisualAction{ .annotate = .highlight }, visualKey(.{ .char = '\r' }).?);
+    try testing.expectEqual(VisualAction.cancel, visualKey(.{ .special = .escape }).?);
 }

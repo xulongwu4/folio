@@ -2,6 +2,9 @@
 const std = @import("std");
 const c = @import("c");
 const layout = @import("layout.zig");
+const text = @import("text.zig");
+const annotations = @import("annotations.zig");
+const Annot = annotations.Annot;
 
 pub const OutlineItem = struct {
     title: [:0]u8,
@@ -23,6 +26,23 @@ pub const Match = struct {
 /// Night mode maps white paper to this color and black ink to night_ink.
 pub const night_paper = [3]u8{ 0x24, 0x24, 0x29 };
 pub const night_ink = [3]u8{ 0xdc, 0xdc, 0xe2 };
+
+/// Native annotation types that Folio draws and edits itself.
+const own_annots: c.PopplerRenderAnnotsFlags = c.POPPLER_RENDER_ANNOTS_TEXT | c.POPPLER_RENDER_ANNOTS_HIGHLIGHT |
+    c.POPPLER_RENDER_ANNOTS_UNDERLINE | c.POPPLER_RENDER_ANNOTS_STRIKEOUT | c.POPPLER_RENDER_ANNOTS_INK |
+    c.POPPLER_RENDER_ANNOTS_POPUP;
+const render_flags: c.PopplerRenderAnnotsFlags = c.POPPLER_RENDER_ANNOTS_ALL & ~own_annots;
+
+fn ownKind(annot: *c.PopplerAnnot) ?annotations.Kind {
+    return switch (c.poppler_annot_get_annot_type(annot)) {
+        c.POPPLER_ANNOT_HIGHLIGHT => .highlight,
+        c.POPPLER_ANNOT_UNDERLINE => .underline,
+        c.POPPLER_ANNOT_STRIKE_OUT => .strikeout,
+        c.POPPLER_ANNOT_TEXT => .note,
+        c.POPPLER_ANNOT_INK => .ink,
+        else => null,
+    };
+}
 
 pub const Document = struct {
     doc: *c.PopplerDocument,
@@ -173,12 +193,212 @@ pub const Document = struct {
         c.cairo_set_source_rgb(cr, 1, 1, 1);
         c.cairo_paint(cr);
         c.cairo_scale(cr, px_scale, px_scale);
-        c.poppler_page_render(self.pages[i], cr);
+        c.poppler_page_render_full(self.pages[i], cr, 0, render_flags);
         c.cairo_destroy(cr);
         c.cairo_surface_flush(surf);
         if (recolor) recolorSurface(surf);
         c.cairo_surface_mark_dirty(surf);
         return surf;
+    }
+
+    /// The text layer of page i.
+    pub fn pageText(self: Document, gpa: std.mem.Allocator, i: usize) !text.PageText {
+        const page = self.pages[i];
+        const raw = c.poppler_page_get_text(page);
+        defer c.g_free(raw);
+        var rects: [*c]c.PopplerRectangle = null;
+        var n: c.guint = 0;
+        _ = c.poppler_page_get_text_layout(page, &rects, &n);
+        defer c.g_free(rects);
+        var cps: std.ArrayList(u21) = .empty;
+        defer cps.deinit(gpa);
+        if (raw != null) {
+            var p: [*c]const u8 = raw;
+            while (p != null and p.* != 0 and cps.items.len < n) {
+                try cps.append(gpa, std.math.cast(u21, c.g_utf8_get_char(p)) orelse 0xfffd);
+                p = c.g_utf8_find_next_char(p, null);
+            }
+        }
+        const rs = try gpa.alloc(text.Rect, cps.items.len);
+        defer gpa.free(rs);
+        for (rs, 0..) |*r, k| {
+            const q = rects[k];
+            r.* = .{ .x1 = @min(q.x1, q.x2), .y1 = @min(q.y1, q.y2), .x2 = @max(q.x1, q.x2), .y2 = @max(q.y1, q.y2) };
+        }
+        return text.PageText.init(gpa, cps.items, rs);
+    }
+
+    /// Size and modification time of the file, to detect outside changes.
+    pub fn fingerprint(self: Document) annotations.Fingerprint {
+        const info = c.g_file_query_info(self.file, "standard::size,time::modified", c.G_FILE_QUERY_INFO_NONE, null, null) orelse return .{};
+        defer c.g_object_unref(info);
+        return .{ .size = c.g_file_info_get_size(info), .mtime = c.g_file_info_get_attribute_uint64(info, "time::modified") };
+    }
+
+    /// Append the annotations stored in the PDF that Folio can edit.
+    pub fn importAnnots(self: Document, gpa: std.mem.Allocator, out: *std.ArrayList(Annot)) !void {
+        for (self.pages, 0..) |page, pi| {
+            const list = c.poppler_page_get_annot_mapping(page);
+            defer c.poppler_page_free_annot_mapping(list);
+            var txt: ?text.PageText = null;
+            defer if (txt) |*t| t.deinit(gpa);
+            const h = self.sizes[pi].h;
+            var it = list;
+            while (it != null) : (it = it.*.next) {
+                const m: *c.PopplerAnnotMapping = @ptrCast(@alignCast(it.*.data));
+                const annot: *c.PopplerAnnot = m.annot orelse continue;
+                const kind = ownKind(annot) orelse continue;
+                var a: Annot = .{ .kind = kind, .page = @intCast(pi), .color = annotations.colorFor(kind, 0) };
+                if (c.poppler_annot_get_color(annot)) |col| {
+                    a.color = (@as(u32, col.*.red >> 8) << 16) | (@as(u32, col.*.green >> 8) << 8) | (col.*.blue >> 8);
+                    c.g_free(col);
+                }
+                var rects: std.ArrayList(text.Rect) = .empty;
+                defer rects.deinit(gpa);
+                var strokes: std.ArrayList([]const annotations.Point) = .empty;
+                defer strokes.deinit(gpa);
+                defer for (strokes.items) |st| gpa.free(st);
+                switch (kind) {
+                    .highlight, .underline, .strikeout => {
+                        const arr = c.poppler_annot_text_markup_get_quadrilaterals(@ptrCast(annot)) orelse continue;
+                        defer _ = c.g_array_free(arr, 1);
+                        const quads: [*]const c.PopplerQuadrilateral = @ptrCast(@alignCast(arr.*.data));
+                        for (quads[0..arr.*.len]) |q| {
+                            const xs = [4]f64{ q.p1.x, q.p2.x, q.p3.x, q.p4.x };
+                            const ys = [4]f64{ q.p1.y, q.p2.y, q.p3.y, q.p4.y };
+                            try rects.append(gpa, .{
+                                .x1 = @min(@min(xs[0], xs[1]), @min(xs[2], xs[3])),
+                                .x2 = @max(@max(xs[0], xs[1]), @max(xs[2], xs[3])),
+                                .y1 = h - @max(@max(ys[0], ys[1]), @max(ys[2], ys[3])),
+                                .y2 = h - @min(@min(ys[0], ys[1]), @min(ys[2], ys[3])),
+                            });
+                        }
+                        if (txt == null) txt = try self.pageText(gpa, pi);
+                        a.text = try txt.?.snippetIn(gpa, rects.items);
+                    },
+                    .note => {
+                        const x = @min(m.area.x1, m.area.x2);
+                        const top = h - @max(m.area.y1, m.area.y2);
+                        try rects.append(gpa, .{ .x1 = x, .y1 = top, .x2 = x + annotations.note_size, .y2 = top + annotations.note_size });
+                    },
+                    .ink => {
+                        var np: usize = 0;
+                        const paths = c.poppler_annot_ink_get_ink_list(@ptrCast(annot), &np);
+                        defer c.g_free(@ptrCast(paths));
+                        for (0..np) |k| {
+                            const path = paths[k];
+                            defer c.poppler_path_free(path);
+                            var npts: usize = 0;
+                            const pts = c.poppler_path_get_points(path, &npts);
+                            const st = try gpa.alloc(annotations.Point, npts);
+                            for (st, 0..) |*pt, j| pt.* = .{ .x = pts[j].x, .y = h - pts[j].y };
+                            try strokes.append(gpa, st);
+                        }
+                    },
+                }
+                const contents = c.poppler_annot_get_contents(annot);
+                defer c.g_free(contents);
+                if (contents != null) a.contents = std.mem.span(@as([*:0]const u8, @ptrCast(contents)));
+                a.rects = rects.items;
+                a.strokes = strokes.items;
+                const owned = try a.clone(gpa);
+                gpa.free(a.text);
+                try out.append(gpa, owned);
+            }
+        }
+    }
+
+    /// Replace the editable native annotations with items, then save the
+    /// PDF to target, or over the original file when target is null.
+    pub fn save(self: Document, gpa: std.mem.Allocator, items: []const Annot, target: ?*c.GFile, err: *?*c.GError) !void {
+        try self.applyAnnots(gpa, items);
+        if (target) |t| if (c.g_file_equal(t, self.file) == 0) return saveTo(self, t, err);
+        const path = c.g_file_get_path(self.file) orelse return error.NotLocal;
+        defer c.g_free(path);
+        const tmp_path = try std.mem.concatWithSentinel(gpa, u8, &.{ std.mem.span(@as([*:0]const u8, @ptrCast(path))), ".folio-tmp" }, 0);
+        defer gpa.free(tmp_path);
+        const tmp = c.g_file_new_for_path(tmp_path.ptr) orelse return error.SaveFailed;
+        defer c.g_object_unref(tmp);
+        try saveTo(self, tmp, err);
+        if (c.g_file_move(tmp, self.file, c.G_FILE_COPY_OVERWRITE, null, null, null, @ptrCast(err)) == 0) {
+            _ = c.g_file_delete(tmp, null, null);
+            return error.SaveFailed;
+        }
+    }
+
+    fn saveTo(self: Document, file: *c.GFile, err: *?*c.GError) !void {
+        const uri = c.g_file_get_uri(file);
+        defer c.g_free(uri);
+        if (c.poppler_document_save(self.doc, uri, @ptrCast(err)) == 0) return error.SaveFailed;
+    }
+
+    fn applyAnnots(self: Document, gpa: std.mem.Allocator, items: []const Annot) !void {
+        for (self.pages) |page| {
+            const list = c.poppler_page_get_annot_mapping(page);
+            defer c.poppler_page_free_annot_mapping(list);
+            var it = list;
+            while (it != null) : (it = it.*.next) {
+                const m: *c.PopplerAnnotMapping = @ptrCast(@alignCast(it.*.data));
+                const annot: *c.PopplerAnnot = m.annot orelse continue;
+                if (ownKind(annot) != null) c.poppler_page_remove_annot(page, annot);
+            }
+        }
+        for (items) |a| {
+            if (a.page >= self.pages.len) continue;
+            const page = self.pages[a.page];
+            const h = self.sizes[a.page].h;
+            const b = a.bounds();
+            var rect = c.PopplerRectangle{ .x1 = b.x1, .y1 = h - b.y2, .x2 = b.x2, .y2 = h - b.y1 };
+            const annot: *c.PopplerAnnot = switch (a.kind) {
+                .highlight, .underline, .strikeout => blk: {
+                    const quads = c.g_array_sized_new(0, 0, @sizeOf(c.PopplerQuadrilateral), @intCast(a.rects.len));
+                    defer c.g_array_unref(quads);
+                    for (a.rects) |r| {
+                        var q = c.PopplerQuadrilateral{
+                            .p1 = .{ .x = r.x1, .y = h - r.y1 },
+                            .p2 = .{ .x = r.x2, .y = h - r.y1 },
+                            .p3 = .{ .x = r.x1, .y = h - r.y2 },
+                            .p4 = .{ .x = r.x2, .y = h - r.y2 },
+                        };
+                        _ = c.g_array_append_vals(quads, &q, 1);
+                    }
+                    break :blk switch (a.kind) {
+                        .highlight => c.poppler_annot_text_markup_new_highlight(self.doc, &rect, quads),
+                        .underline => c.poppler_annot_text_markup_new_underline(self.doc, &rect, quads),
+                        else => c.poppler_annot_text_markup_new_strikeout(self.doc, &rect, quads),
+                    } orelse continue;
+                },
+                .note => c.poppler_annot_text_new(self.doc, &rect) orelse continue,
+                .ink => c.poppler_annot_ink_new(self.doc, &rect) orelse continue,
+            };
+            defer c.g_object_unref(annot);
+            var color = c.PopplerColor{
+                .red = @intCast(((a.color >> 16) & 0xff) * 257),
+                .green = @intCast(((a.color >> 8) & 0xff) * 257),
+                .blue = @intCast((a.color & 0xff) * 257),
+            };
+            c.poppler_annot_set_color(annot, &color);
+            if (a.contents.len > 0) {
+                const z = try gpa.dupeSentinel(u8, a.contents, 0);
+                defer gpa.free(z);
+                c.poppler_annot_set_contents(annot, z.ptr);
+            }
+            c.poppler_page_add_annot(page, annot);
+            if (a.kind == .ink) {
+                // Poppler wants the ink list set after the annotation is on a page.
+                c.poppler_annot_set_border_width(annot, 2);
+                const paths = try gpa.alloc(?*c.PopplerPath, a.strokes.len);
+                defer gpa.free(paths);
+                for (a.strokes, 0..) |st, k| {
+                    const pts = try gpa.alloc(c.PopplerPoint, st.len);
+                    defer gpa.free(pts);
+                    for (st, 0..) |pt, j| pts[j] = .{ .x = pt.x, .y = h - pt.y };
+                    paths[k] = c.poppler_path_new_from_array(pts.ptr, pts.len);
+                }
+                defer for (paths) |path| if (path) |pp| c.poppler_path_free(pp);
+                c.poppler_annot_ink_set_ink_list(@ptrCast(annot), @ptrCast(paths.ptr), paths.len);
+            }
+        }
     }
 };
 
@@ -213,6 +433,10 @@ pub fn recolorPixel(px: u32) u32 {
         out |= m << @intCast(16 - 8 * k);
     }
     return out;
+}
+
+test "document api compiles" {
+    std.testing.refAllDecls(Document);
 }
 
 test "recolor maps white to paper and black to ink" {

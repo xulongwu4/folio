@@ -9,6 +9,7 @@ A keyboard-driven PDF reader written in Zig, on GTK4, libadwaita and Poppler.
 - Vim-style keys, count prefixes ("12G", "5j") and a ":" command bar with completion.
 - Incremental search with smart case. Matches are highlighted and you move between them with n and N.
 - Outline (table of contents) sidebar that you can use from the keyboard.
+- Annotations: highlight, underline, strike out, sticky notes and freehand ink, in six colors, with undo and redo. See [Annotations](#annotations).
 - Night mode that recolors pages to light ink on dark paper and keeps images readable.
 - Remembers page, scroll offset, zoom and fit for each file. Remembers night mode globally.
 - Follows the system light/dark style and accent color. Supports drag-and-drop and opening files with a file dialog.
@@ -42,7 +43,7 @@ Run the unit tests:
 | / then n / N | Search, then next / previous match |
 | : | Command bar |
 | t, Tab, F9 | Toggle the outline |
-| i, Ctrl-r | Toggle night mode |
+| i | Toggle night mode |
 | F, F11 | Fullscreen |
 | b | Hide or show the header bar |
 | o, Ctrl-o | Open a file |
@@ -53,6 +54,42 @@ Run the unit tests:
 
 Most motions accept a count, for example 5j or 3n.
 
+## Annotations
+
+Folio supports highlights, underlines, strike-outs, sticky notes and freehand ink.
+
+Folio saves annotations automatically to a sidecar file in
+~/.local/state/folio/annotations/, so the PDF stays unchanged until you
+write them into it with Ctrl-s or :write. The subtitle shows "Edited"
+while there are annotations that are not in the PDF yet. When you open a
+PDF that already has annotations of these types, Folio imports them.
+
+Select text with the keyboard:
+
+1. Press v. Labels appear on the words on screen.
+2. Type the label of the word where the selection starts.
+3. Extend the selection with h l (character), w b e (word), j k (line) and 0 $ (line start and end). Press o to move the other end.
+4. Press a to highlight, u to underline, x to strike out or n to highlight and add a note. Press y to copy the text, or Esc to cancel.
+
+You can also select text by dragging with the mouse, double-clicking a word
+or triple-clicking a line. A toolbar with the same actions and the colors
+appears next to the selection.
+
+| Keys | Action |
+| --- | --- |
+| v | Select text by word labels |
+| c | Add a sticky note at a labeled word (right-click also adds one) |
+| D | Draw freehand; Esc or D again ends drawing |
+| 1 to 6 | Pick a color, or recolor the selected annotation |
+| e | Edit the note of the selected annotation |
+| d, Delete | Delete the selected annotation |
+| u, Ctrl-z | Undo |
+| Ctrl-r, Ctrl-Shift-z | Redo |
+| A | Annotations sidebar (j k move, Enter jumps, e edits, d deletes) |
+| Ctrl-s | Save the annotations into the PDF |
+
+Click an annotation to select it. In the note editor, Ctrl-Enter saves and Esc cancels.
+
 ## Commands
 
 Type ":" and then a command. Unique prefixes work, and Tab completes.
@@ -61,13 +98,18 @@ Type ":" and then a command. Unique prefixes work, and Tab completes.
     :find beta        :open [path]     :reload      :outline
     :recolor          :theme system|light|dark      :fullscreen
     :help             :quit
+    :write [path]     :annotations     :color yellow|green|blue|pink|orange|purple
+    :draw
 
 ## Layout
 
     src/main.zig       entry point and test root
     src/app.zig        window, header bar, sidebar, command bar, key dispatch
     src/viewer.zig     page canvas: scrolling, zoom, render cache, search
-    src/document.zig   Poppler wrapper: pages, outline, search, rendering, recolor
+    src/document.zig   Poppler wrapper: pages, outline, search, rendering, recolor,
+                       annotation import and export
+    src/annotations.zig  annotation model, undo/redo store, JSON sidecar (tested)
+    src/text.zig       page text: hit testing, motions, selection quads, hints (tested)
     src/layout.zig     continuous page layout math (pure, tested)
     src/keymap.zig     key and count state machine (pure, tested)
     src/commands.zig   command-bar parser and completion (pure, tested)

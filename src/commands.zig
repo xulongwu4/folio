@@ -1,5 +1,6 @@
 //! Parser for the ":" command bar.
 const std = @import("std");
+const annotations = @import("annotations.zig");
 
 pub const Theme = enum { system, light, dark };
 
@@ -19,6 +20,12 @@ pub const Command = union(enum) {
     fullscreen,
     help,
     quit,
+    /// Save annotations into the PDF, or into a copy at the given path.
+    write: ?[]const u8,
+    annotations,
+    /// Palette index.
+    color: u8,
+    draw,
     /// Known command with bad arguments; the payload is its usage text.
     usage: []const u8,
     unknown: []const u8,
@@ -39,6 +46,10 @@ pub const specs = [_]Spec{
     .{ .name = "fullscreen", .usage = "fullscreen" },
     .{ .name = "help", .usage = "help" },
     .{ .name = "quit", .usage = "quit" },
+    .{ .name = "write", .usage = "write [path]" },
+    .{ .name = "annotations", .usage = "annotations" },
+    .{ .name = "color", .usage = "color yellow|green|blue|pink|orange|purple" },
+    .{ .name = "draw", .usage = "draw" },
 };
 
 const aliases = [_][2][]const u8{
@@ -46,6 +57,8 @@ const aliases = [_][2][]const u8{
     .{ "page", "goto" },
     .{ "toc", "outline" },
     .{ "invert", "recolor" },
+    .{ "w", "write" },
+    .{ "colour", "color" },
 };
 
 const eql = std.mem.eql;
@@ -99,6 +112,10 @@ pub fn parse(line: []const u8) Command {
     if (eql(u8, name, "fullscreen")) return .fullscreen;
     if (eql(u8, name, "help")) return .help;
     if (eql(u8, name, "quit")) return .quit;
+    if (eql(u8, name, "write")) return .{ .write = if (arg.len > 0) arg else null };
+    if (eql(u8, name, "annotations")) return .annotations;
+    if (eql(u8, name, "color")) return .{ .color = @intCast(annotations.colorIndex(arg) orelse return usage) };
+    if (eql(u8, name, "draw")) return .draw;
     unreachable;
 }
 
@@ -171,4 +188,12 @@ test "completion and hints" {
     try testing.expectEqualStrings("fit width|page   ·   find <text>   ·   fullscreen", hint("f", &buf));
     try testing.expectEqualStrings("zoom <percent>", hint("zoom 12", &buf));
     try testing.expectEqualStrings("No matching command", hint("xyz", &buf));
+}
+
+test "annotation commands" {
+    try std.testing.expectEqual(@as(?[]const u8, null), parse("w").write);
+    try std.testing.expectEqualStrings("copy.pdf", parse("write copy.pdf").write.?);
+    try std.testing.expectEqual(Command{ .color = 2 }, parse("color blue"));
+    try std.testing.expectEqual(Command.annotations, parse("ann"));
+    try std.testing.expectEqual(Command.draw, parse("dr"));
 }

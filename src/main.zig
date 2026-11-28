@@ -10,4 +10,8 @@ test {
     _ = @import("layout.zig");
     _ = @import("keymap.zig");
     _ = @import("commands.zig");
+    _ = @import("text.zig");
+    _ = @import("annotations.zig");
+    _ = @import("document.zig");
+    _ = @import("viewer.zig");
 }

@@ -1,10 +1,13 @@
 //! The document canvas: a GtkDrawingArea with its own smooth scrolling,
-//! zooming, background page rendering and search highlighting.
+//! zooming, background page rendering, search highlighting, text
+//! selection and annotations.
 const std = @import("std");
 const c = @import("c");
 const gtk = @import("gtk.zig");
 const layout = @import("layout.zig");
 const document = @import("document.zig");
+const text = @import("text.zig");
+const annotations = @import("annotations.zig");
 
 const Document = document.Document;
 const Match = document.Match;
@@ -29,12 +32,37 @@ const Cached = struct {
     recolor: bool = false,
 };
 
+pub const Mode = enum { normal, hint, visual, draw };
+pub const HintPurpose = enum { visual, note };
+pub const HintResult = enum { pending, chosen, rejected };
+
+/// A point on a page, in page points with a top-left origin.
+pub const PagePoint = struct { page: u32, x: f64, y: f64 };
+
+/// Selected text: a character range on one page.
+pub const Selection = struct { page: u32, anchor: u32, cursor: u32 };
+
+const Hint = struct { page: u32, char: u32 };
+const DragMode = enum { none, pan, select, annot, ink };
+
 pub const Listener = struct {
     ctx: ?*anyopaque = null,
     /// Page, zoom or search state changed.
     changed: ?*const fn (?*anyopaque) void = null,
     /// A search finished; the argument is the number of matches.
     search_done: ?*const fn (?*anyopaque, usize) void = null,
+    /// The viewer added or changed annotations in the store.
+    annots_changed: ?*const fn (?*anyopaque) void = null,
+    /// Mode, selection, color or selected annotation changed.
+    mode_changed: ?*const fn (?*anyopaque) void = null,
+    /// A mouse selection ended at widget point (x, y).
+    selection_done: ?*const fn (?*anyopaque, f64, f64) void = null,
+    /// An annotation was clicked at widget point (x, y).
+    annot_clicked: ?*const fn (?*anyopaque, u64, f64, f64) void = null,
+    /// The user asked for a new sticky note at a page point.
+    note_requested: ?*const fn (?*anyopaque, PagePoint) void = null,
+    /// The view scrolled or zoomed.
+    moved: ?*const fn (?*anyopaque) void = null,
 };
 
 pub const Viewer = struct {
@@ -89,6 +117,32 @@ pub const Viewer = struct {
     last_page: usize = std.math.maxInt(usize),
     last_scale: f64 = 0,
 
+    store: ?*annotations.Store = null,
+    /// Text layers, loaded on first use.
+    texts: []?text.PageText = &.{},
+    mode: Mode = .normal,
+    hint_purpose: HintPurpose = .visual,
+    hints: std.ArrayList(Hint) = .empty,
+    hint_width: usize = 1,
+    hint_typed: [8]u8 = undefined,
+    hint_len: usize = 0,
+    sel: ?Selection = null,
+    selected: ?u64 = null,
+    color_idx: usize = 0,
+    cursor_name: ?[*:0]const u8 = null,
+
+    drag_mode: DragMode = .none,
+    drag_sx: f64 = 0,
+    drag_sy: f64 = 0,
+    drag_page: u32 = 0,
+    drag_char: u32 = 0,
+    drag_id: u64 = 0,
+    multi_click: bool = false,
+    stroke: std.ArrayList(annotations.Point) = .empty,
+    stroke_page: u32 = 0,
+    /// Ink annotation that new strokes of this draw session extend.
+    ink_id: ?u64 = null,
+
     /// The viewer frees itself when its drawing area is finalized.
     pub fn create(gpa: std.mem.Allocator) !*Viewer {
         const self = try gpa.create(Viewer);
@@ -117,6 +171,11 @@ pub const Viewer = struct {
         gtk.connect(drag, "drag-end", &onDragEnd, self);
         c.gtk_widget_add_controller(area, @ptrCast(@alignCast(drag)));
 
+        const click = c.gtk_gesture_click_new();
+        c.gtk_gesture_single_set_button(@ptrCast(@alignCast(click)), 0);
+        gtk.connect(click, "pressed", &onClick, self);
+        c.gtk_widget_add_controller(area, @ptrCast(@alignCast(click)));
+
         const zoom = c.gtk_gesture_zoom_new();
         gtk.connect(zoom, "begin", &onPinchBegin, self);
         gtk.connect(zoom, "scale-changed", &onPinchScale, self);
@@ -129,6 +188,8 @@ pub const Viewer = struct {
         self.listener = .{};
         self.setDocument(null, null);
         self.matches.deinit(self.gpa);
+        self.hints.deinit(self.gpa);
+        self.stroke.deinit(self.gpa);
         self.gpa.destroy(self);
     }
 
@@ -145,6 +206,15 @@ pub const Viewer = struct {
         self.cache = &.{};
         if (self.lay) |*l| l.deinit(self.gpa);
         self.lay = null;
+        for (self.texts) |*t| if (t.*) |*pt| pt.deinit(self.gpa);
+        self.gpa.free(self.texts);
+        self.texts = &.{};
+        self.hints.clearRetainingCapacity();
+        self.mode = .normal;
+        self.sel = null;
+        self.selected = null;
+        self.ink_id = null;
+        self.drag_mode = .none;
         self.doc = doc;
         self.x = 0;
         self.y = 0;
@@ -161,6 +231,8 @@ pub const Viewer = struct {
                 break :load;
             };
             @memset(self.cache, .{});
+            self.texts = self.gpa.alloc(?text.PageText, d.sizes.len) catch &.{};
+            @memset(self.texts, null);
             const s = st orelse ViewState{};
             if (self.view_w > 0) self.applyState(s) else self.pending = s;
         }
@@ -264,6 +336,7 @@ pub const Viewer = struct {
         self.ensureTick();
         c.gtk_widget_queue_draw(self.area);
         self.scheduleRender();
+        if (self.listener.moved) |f| f(self.listener.ctx);
         const p = self.currentPage();
         if (p != self.last_page or self.scale != self.last_scale) {
             self.last_page = p;
@@ -373,6 +446,401 @@ pub const Viewer = struct {
         c.gtk_widget_queue_draw(self.area);
     }
 
+
+    // ----- annotations -----
+
+    pub fn setStore(self: *Viewer, store: ?*annotations.Store) void {
+        self.store = store;
+        c.gtk_widget_queue_draw(self.area);
+    }
+
+    /// Redraw after the store changed; forget annotations that are gone.
+    pub fn annotsChanged(self: *Viewer) void {
+        const store = self.store;
+        if (self.selected) |id| if (store == null or store.?.get(id) == null) {
+            self.selected = null;
+        };
+        if (self.ink_id) |id| if (store == null or store.?.get(id) == null) {
+            self.ink_id = null;
+        };
+        c.gtk_widget_queue_draw(self.area);
+    }
+
+    fn notifyAnnots(self: *Viewer) void {
+        if (self.listener.annots_changed) |f| f(self.listener.ctx);
+    }
+
+    fn modeChanged(self: *Viewer) void {
+        if (self.listener.mode_changed) |f| f(self.listener.ctx);
+    }
+
+    fn pageText(self: *Viewer, i: usize) ?*text.PageText {
+        if (i >= self.texts.len) return null;
+        if (self.texts[i] == null) self.texts[i] = self.doc.?.pageText(self.gpa, i) catch return null;
+        return &self.texts[i].?;
+    }
+
+    /// Page coordinates of a widget point, relative to a given page.
+    fn pointOnPage(self: *const Viewer, page: usize, wx: f64, wy: f64) [2]f64 {
+        const lay = self.lay.?;
+        return .{
+            (self.x + wx - self.pageLeft(page)) / self.scale,
+            (self.y + wy - lay.top(page, self.scale)) / self.scale,
+        };
+    }
+
+    /// The page point under widget point (wx, wy), if it is on a page.
+    pub fn pageAtPoint(self: *const Viewer, wx: f64, wy: f64) ?PagePoint {
+        const lay = self.lay orelse return null;
+        const p = lay.pageAt(self.y + wy, self.scale);
+        const pt = self.pointOnPage(p, wx, wy);
+        const size = lay.sizes[p];
+        if (pt[0] < 0 or pt[1] < 0 or pt[0] > size.w or pt[1] > size.h) return null;
+        return .{ .page = @intCast(p), .x = pt[0], .y = pt[1] };
+    }
+
+    /// Widget coordinates of a page point.
+    pub fn toWidget(self: *const Viewer, page: usize, x: f64, y: f64) [2]f64 {
+        const lay = self.lay orelse return .{ 0, 0 };
+        return .{ self.pageLeft(page) + x * self.scale - self.x, lay.top(page, self.scale) + y * self.scale - self.y };
+    }
+
+    /// Widget rectangle (x, y, w, h) of an annotation, for popovers.
+    pub fn annotWidgetRect(self: *const Viewer, id: u64) ?[4]f64 {
+        const a = (self.store orelse return null).get(id) orelse return null;
+        const b = a.bounds();
+        const p0 = self.toWidget(a.page, b.x1, b.y1);
+        const p1 = self.toWidget(a.page, b.x2, b.y2);
+        return .{ p0[0], p0[1], @max(1, p1[0] - p0[0]), @max(1, p1[1] - p0[1]) };
+    }
+
+    fn annotAt(self: *const Viewer, pp: PagePoint) ?u64 {
+        const store = self.store orelse return null;
+        var i = store.items.items.len;
+        while (i > 0) {
+            i -= 1;
+            const a = store.items.items[i];
+            if (a.page == pp.page and a.hit(pp.x, pp.y)) return a.id;
+        }
+        return null;
+    }
+
+    pub fn selectedAnnot(self: *const Viewer) ?u64 {
+        return self.selected;
+    }
+
+    pub fn selectAnnot(self: *Viewer, id: ?u64) void {
+        self.selected = id;
+        c.gtk_widget_queue_draw(self.area);
+        self.modeChanged();
+    }
+
+    pub fn revealAnnot(self: *Viewer, id: u64) void {
+        const a = (self.store orelse return).get(id) orelse return;
+        self.revealRect(a.page, a.bounds());
+    }
+
+    pub fn setColor(self: *Viewer, idx: usize) void {
+        self.color_idx = idx % annotations.palette.len;
+        c.gtk_widget_queue_draw(self.area);
+        self.modeChanged();
+    }
+
+    fn clickEmpty(self: *Viewer) void {
+        if (self.mode == .visual or self.mode == .hint) self.cancelMode();
+        if (self.selected != null) self.selectAnnot(null);
+    }
+
+    fn setCursor(self: *Viewer, name: ?[*:0]const u8) void {
+        if (self.cursor_name == name) return;
+        self.cursor_name = name;
+        if (name) |n| c.gtk_widget_set_cursor_from_name(self.area, n) else c.gtk_widget_set_cursor(self.area, null);
+    }
+
+    fn updateCursor(self: *Viewer, x: f64, y: f64) void {
+        if (self.drag_mode != .none) return;
+        if (self.mode == .draw) return self.setCursor("crosshair");
+        const pp = self.pageAtPoint(x, y) orelse return self.setCursor(null);
+        if (self.annotAt(pp) != null) return self.setCursor("pointer");
+        if (self.pageText(pp.page)) |t| if (t.hit(pp.x, pp.y, 1.5) != null) return self.setCursor("text");
+        self.setCursor(null);
+    }
+
+    /// Back to normal mode, dropping hints, selection and the draw session.
+    pub fn cancelMode(self: *Viewer) void {
+        self.hints.clearRetainingCapacity();
+        self.hint_len = 0;
+        self.sel = null;
+        self.ink_id = null;
+        self.mode = .normal;
+        self.cursor_name = null;
+        self.updateCursor(self.pointer_x, self.pointer_y);
+        c.gtk_widget_queue_draw(self.area);
+        self.modeChanged();
+    }
+
+    pub fn setDrawMode(self: *Viewer, on: bool) void {
+        if (!on) {
+            if (self.mode == .draw) self.cancelMode();
+            return;
+        }
+        if (self.lay == null) return;
+        self.cancelMode();
+        self.mode = .draw;
+        self.setCursor("crosshair");
+        self.modeChanged();
+    }
+
+    /// Label the visible words so one can be picked by typing its label.
+    pub fn startHints(self: *Viewer, purpose: HintPurpose) bool {
+        const lay = self.lay orelse return false;
+        self.cancelMode();
+        const s = self.scale;
+        const r = self.visibleRange();
+        var starts: std.ArrayList(u32) = .empty;
+        defer starts.deinit(self.gpa);
+        var i = r[0];
+        while (i <= r[1]) : (i += 1) {
+            const t = self.pageText(i) orelse continue;
+            const left = self.pageLeft(i);
+            const top = lay.top(i, s);
+            const region = text.Rect{
+                .x1 = (self.x - left) / s,
+                .y1 = (self.y - top) / s,
+                .x2 = (self.x + self.view_w - left) / s,
+                .y2 = (self.y + self.view_h - top) / s,
+            };
+            starts.clearRetainingCapacity();
+            t.wordStarts(self.gpa, region, 40 / s, 17 / s, &starts) catch continue;
+            for (starts.items) |ch| self.hints.append(self.gpa, .{ .page = @intCast(i), .char = ch }) catch break;
+        }
+        if (self.hints.items.len == 0) return false;
+        self.hint_width = @min(text.hintWidth(self.hints.items.len), self.hint_typed.len);
+        self.hint_len = 0;
+        self.hint_purpose = purpose;
+        self.mode = .hint;
+        c.gtk_widget_queue_draw(self.area);
+        self.modeChanged();
+        return true;
+    }
+
+    /// Feed one typed character to the hint labels.
+    pub fn hintKey(self: *Viewer, ch: u21) HintResult {
+        if (ch > 127 or std.mem.indexOfScalar(u8, text.hint_alphabet, @intCast(ch)) == null) {
+            self.cancelMode();
+            return .rejected;
+        }
+        self.hint_typed[self.hint_len] = @intCast(ch);
+        self.hint_len += 1;
+        const typed = self.hint_typed[0..self.hint_len];
+        var buf: [8]u8 = undefined;
+        var any = false;
+        for (self.hints.items, 0..) |h, k| {
+            const label = text.hintLabel(k, self.hint_width, &buf);
+            if (!std.mem.startsWith(u8, label, typed)) continue;
+            any = true;
+            if (self.hint_len == self.hint_width) return self.pickHint(h);
+        }
+        if (!any) {
+            self.cancelMode();
+            return .rejected;
+        }
+        c.gtk_widget_queue_draw(self.area);
+        return .pending;
+    }
+
+    fn pickHint(self: *Viewer, h: Hint) HintResult {
+        self.hints.clearRetainingCapacity();
+        self.hint_len = 0;
+        const t = self.pageText(h.page) orelse return .rejected;
+        switch (self.hint_purpose) {
+            .visual => {
+                const w = t.wordAt(h.char);
+                self.sel = .{ .page = h.page, .anchor = @intCast(w[0]), .cursor = @intCast(w[1]) };
+                self.mode = .visual;
+            },
+            .note => {
+                self.mode = .normal;
+                const r = t.chars[h.char].rect;
+                if (self.listener.note_requested) |f| f(self.listener.ctx, .{
+                    .page = h.page,
+                    .x = @max(0, r.x1 - annotations.note_size - 2),
+                    .y = @max(0, r.centerY() - annotations.note_size / 2),
+                });
+            },
+        }
+        c.gtk_widget_queue_draw(self.area);
+        self.modeChanged();
+        return .chosen;
+    }
+
+    pub fn visualMove(self: *Viewer, m: text.Motion) void {
+        var cur = self.sel orelse return;
+        const t = self.pageText(cur.page) orelse return;
+        if (t.chars.len == 0) return;
+        cur.cursor = @intCast(t.move(cur.cursor, m));
+        self.sel = cur;
+        self.revealRect(cur.page, t.chars[cur.cursor].rect);
+        c.gtk_widget_queue_draw(self.area);
+    }
+
+    pub fn visualSwap(self: *Viewer) void {
+        if (self.sel) |*sel| std.mem.swap(u32, &sel.anchor, &sel.cursor);
+        c.gtk_widget_queue_draw(self.area);
+    }
+
+    /// Plain text of the selection; caller frees.
+    pub fn selectionText(self: *Viewer) ?[]u8 {
+        const sel = self.sel orelse return null;
+        const t = self.pageText(sel.page) orelse return null;
+        return t.snippet(self.gpa, sel.anchor, sel.cursor) catch null;
+    }
+
+    /// Widget point just below the end of the selection.
+    pub fn selectionPoint(self: *Viewer) ?[2]f64 {
+        const sel = self.sel orelse return null;
+        const t = self.pageText(sel.page) orelse return null;
+        if (sel.cursor >= t.chars.len) return null;
+        const r = t.chars[@max(sel.anchor, sel.cursor)].rect;
+        return self.toWidget(sel.page, r.x2, r.y2);
+    }
+
+    /// Turn the selection into an annotation; returns its id.
+    pub fn annotateSelection(self: *Viewer, kind: annotations.Kind) ?u64 {
+        const sel = self.sel orelse return null;
+        const store = self.store orelse return null;
+        const t = self.pageText(sel.page) orelse return null;
+        var rects: std.ArrayList(text.Rect) = .empty;
+        defer rects.deinit(self.gpa);
+        t.quads(self.gpa, sel.anchor, sel.cursor, &rects) catch return null;
+        if (rects.items.len == 0) return null;
+        const snippet = t.snippet(self.gpa, sel.anchor, sel.cursor) catch return null;
+        defer self.gpa.free(snippet);
+        const id = store.add(.{
+            .kind = kind,
+            .page = sel.page,
+            .color = annotations.colorFor(kind, self.color_idx),
+            .rects = rects.items,
+            .text = snippet,
+        }) catch return null;
+        self.sel = null;
+        self.mode = .normal;
+        self.selected = id;
+        c.gtk_widget_queue_draw(self.area);
+        self.notifyAnnots();
+        self.modeChanged();
+        return id;
+    }
+
+    /// Store the finished stroke, extending this session's ink annotation
+    /// when it is on the same page and has the same color.
+    fn finishStroke(self: *Viewer) void {
+        defer self.stroke.clearRetainingCapacity();
+        if (self.stroke.items.len < 2) return;
+        const store = self.store orelse return;
+        const color = annotations.colorFor(.ink, self.color_idx);
+        var strokes: std.ArrayList([]const annotations.Point) = .empty;
+        defer strokes.deinit(self.gpa);
+        if (self.ink_id) |id| if (store.get(id)) |a| if (a.page == self.stroke_page and a.color == color) {
+            strokes.appendSlice(self.gpa, a.strokes) catch return;
+            strokes.append(self.gpa, self.stroke.items) catch return;
+            var updated = a.*;
+            updated.strokes = strokes.items;
+            store.update(id, updated) catch return;
+            self.notifyAnnots();
+            return;
+        };
+        strokes.append(self.gpa, self.stroke.items) catch return;
+        self.ink_id = store.add(.{ .kind = .ink, .page = self.stroke_page, .color = color, .strokes = strokes.items }) catch return;
+        self.notifyAnnots();
+    }
+
+    fn drawAnnots(self: *Viewer, cr: *c.cairo_t, page: usize, left: f64, top: f64) void {
+        const store = self.store orelse return;
+        const s = self.scale;
+        for (store.items.items) |a| {
+            if (a.page != page) continue;
+            drawAnnot(cr, a, left, top, s, self.recolor);
+            if (self.selected != a.id) continue;
+            c.cairo_save(cr);
+            switch (a.kind) {
+                // Outline each line of text markup so the box does not cross
+                // neighbouring lines.
+                .highlight, .underline, .strikeout => for (a.rects) |r| {
+                    roundedRect(cr, left + r.x1 * s - 2, top + r.y1 * s - 1.5, (r.x2 - r.x1) * s + 4, (r.y2 - r.y1) * s + 3, 3);
+                },
+                .note, .ink => {
+                    const b = a.bounds();
+                    const pad: f64 = 4;
+                    const extra = if (a.kind == .note) @max(0, 12 - annotations.note_size * s) else 0;
+                    roundedRect(cr, left + b.x1 * s - pad, top + b.y1 * s - pad, (b.x2 - b.x1) * s + 2 * pad + extra, (b.y2 - b.y1) * s + 2 * pad + extra, 4);
+                    const dash = [_]f64{ 5, 3 };
+                    c.cairo_set_dash(cr, &dash, dash.len, 0);
+                },
+            }
+            c.cairo_set_line_width(cr, 1.5);
+            c.cairo_set_source_rgba(cr, self.accent[0], self.accent[1], self.accent[2], 0.95);
+            c.cairo_stroke(cr);
+            c.cairo_restore(cr);
+        }
+    }
+
+    fn drawSelection(self: *Viewer, cr: *c.cairo_t, page: usize, left: f64, top: f64) void {
+        const sel = self.sel orelse return;
+        if (sel.page != page or page >= self.texts.len) return;
+        const t = self.texts[page] orelse return;
+        if (sel.cursor >= t.chars.len) return;
+        const s = self.scale;
+        const a = self.accent;
+        var rects: std.ArrayList(text.Rect) = .empty;
+        defer rects.deinit(self.gpa);
+        t.quads(self.gpa, sel.anchor, sel.cursor, &rects) catch return;
+        for (rects.items) |r| c.cairo_rectangle(cr, left + r.x1 * s, top + r.y1 * s, (r.x2 - r.x1) * s, (r.y2 - r.y1) * s);
+        c.cairo_set_source_rgba(cr, a[0], a[1], a[2], 0.28);
+        c.cairo_fill(cr);
+        if (self.mode != .visual) return;
+        const r = t.chars[sel.cursor].rect;
+        roundedRect(cr, left + r.x1 * s - 1, top + r.y1 * s - 1, (r.x2 - r.x1) * s + 2, (r.y2 - r.y1) * s + 2, 2);
+        c.cairo_set_source_rgba(cr, a[0], a[1], a[2], 1);
+        c.cairo_set_line_width(cr, 1.5);
+        c.cairo_stroke(cr);
+    }
+
+    fn drawHints(self: *Viewer, cr: *c.cairo_t, page: usize, left: f64, top: f64) void {
+        if (self.mode != .hint or page >= self.texts.len) return;
+        const t = self.texts[page] orelse return;
+        const s = self.scale;
+        const a = self.accent;
+        const typed = self.hint_typed[0..self.hint_len];
+        c.cairo_save(cr);
+        c.cairo_select_font_face(cr, "monospace", c.CAIRO_FONT_SLANT_NORMAL, c.CAIRO_FONT_WEIGHT_BOLD);
+        c.cairo_set_font_size(cr, 11);
+        for (self.hints.items, 0..) |h, k| {
+            if (h.page != page) continue;
+            var buf: [9]u8 = undefined;
+            const label = text.hintLabel(k, self.hint_width, &buf);
+            if (!std.mem.startsWith(u8, label, typed)) continue;
+            buf[label.len] = 0;
+            const r = t.chars[h.char].rect;
+            var ext: c.cairo_text_extents_t = undefined;
+            c.cairo_text_extents(cr, &buf, &ext);
+            const bx = left + r.x1 * s - 3;
+            const by = top + r.y1 * s - 4;
+            roundedRect(cr, bx, by, ext.x_advance + 8, 16, 4);
+            c.cairo_set_source_rgba(cr, a[0] * 0.8, a[1] * 0.8, a[2] * 0.8, 0.96);
+            c.cairo_fill(cr);
+            c.cairo_move_to(cr, bx + 4, by + 12);
+            var head: [9]u8 = undefined;
+            @memcpy(head[0..typed.len], typed);
+            head[typed.len] = 0;
+            c.cairo_set_source_rgba(cr, 1, 1, 1, 0.5);
+            c.cairo_show_text(cr, &head);
+            c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
+            c.cairo_show_text(cr, buf[typed.len..].ptr);
+        }
+        c.cairo_restore(cr);
+    }
+
     // ----- rendering -----
 
     fn wantPx(self: *const Viewer, i: usize) f64 {
@@ -476,7 +944,12 @@ pub const Viewer = struct {
                 c.cairo_rectangle(cr, x0, y0, w, h);
                 c.cairo_fill(cr);
             }
+            self.drawAnnots(cr, i, left, top);
             self.drawMatches(cr, i, left, top);
+            self.drawSelection(cr, i, left, top);
+            self.drawHints(cr, i, left, top);
+            if (self.drag_mode == .ink and self.stroke_page == i)
+                drawStroke(cr, self.stroke.items, left, top, s, annotations.colorFor(.ink, self.color_idx));
         }
         self.drawScrollbar(cr, lay);
     }
@@ -617,13 +1090,18 @@ pub const Viewer = struct {
 
     /// Scroll so the current match is comfortably inside the viewport.
     fn revealMatch(self: *Viewer) void {
-        const lay = self.lay orelse return;
         const m = self.matches.items[self.current orelse return];
+        self.revealRect(m.page, .{ .x1 = m.x1, .y1 = m.y1, .x2 = m.x2, .y2 = m.y2 });
+    }
+
+    /// Scroll so a page rectangle is comfortably inside the viewport.
+    fn revealRect(self: *Viewer, page: usize, r: text.Rect) void {
+        const lay = self.lay orelse return;
         const s = self.scale;
-        const mx = self.pageLeft(m.page) + m.x1 * s;
-        const my = lay.top(m.page, s) + m.y1 * s;
-        const mw = (m.x2 - m.x1) * s;
-        const mh = (m.y2 - m.y1) * s;
+        const mx = self.pageLeft(page) + r.x1 * s;
+        const my = lay.top(page, s) + r.y1 * s;
+        const mw = (r.x2 - r.x1) * s;
+        const mh = (r.y2 - r.y1) * s;
         var tx = self.tx;
         var ty = self.ty;
         if (my < ty + page_pad or my + mh > ty + self.view_h - page_pad) ty = my - self.view_h / 3;
@@ -732,26 +1210,132 @@ pub const Viewer = struct {
         const self: *Viewer = @ptrCast(@alignCast(data));
         self.pointer_x = x;
         self.pointer_y = y;
+        self.updateCursor(x, y);
     }
 
-    fn onDragBegin(_: ?*anyopaque, _: f64, _: f64, data: ?*anyopaque) callconv(.c) void {
+    /// A primary-button drag pans, selects text, or draws ink,
+    /// depending on what is under the pointer and the mode.
+    fn onDragBegin(_: ?*anyopaque, sx: f64, sy: f64, data: ?*anyopaque) callconv(.c) void {
         const self: *Viewer = @ptrCast(@alignCast(data));
         self.drag_x = self.tx;
         self.drag_y = self.ty;
+        self.drag_sx = sx;
+        self.drag_sy = sy;
         self.vx = 0;
         self.vy = 0;
         _ = c.gtk_widget_grab_focus(self.area);
+        self.drag_mode = .pan;
+        if (self.mode == .hint) self.cancelMode();
+        const pp = self.pageAtPoint(sx, sy) orelse return;
+        if (self.mode == .draw) {
+            self.drag_mode = .ink;
+            self.stroke_page = pp.page;
+            self.stroke.clearRetainingCapacity();
+            self.stroke.append(self.gpa, .{ .x = pp.x, .y = pp.y }) catch {};
+            return;
+        }
+        if (self.annotAt(pp)) |id| {
+            self.drag_mode = .annot;
+            self.drag_id = id;
+            return;
+        }
+        if (self.pageText(pp.page)) |t| if (t.hit(pp.x, pp.y, 1.5)) |ch| {
+            self.drag_mode = .select;
+            self.drag_page = pp.page;
+            self.drag_char = @intCast(ch);
+        };
     }
 
     fn onDragUpdate(_: ?*anyopaque, ox: f64, oy: f64, data: ?*anyopaque) callconv(.c) void {
         const self: *Viewer = @ptrCast(@alignCast(data));
-        if (@abs(ox) + @abs(oy) > 2) c.gtk_widget_set_cursor_from_name(self.area, "grabbing");
-        self.moveTo(self.drag_x - ox, self.drag_y - oy, false);
+        const moved = @abs(ox) + @abs(oy) > 3;
+        switch (self.drag_mode) {
+            .none => {},
+            .annot => if (moved) {
+                self.drag_mode = .pan;
+            },
+            .pan => {
+                if (moved) self.setCursor("grabbing");
+                self.moveTo(self.drag_x - ox, self.drag_y - oy, false);
+            },
+            .select => if (moved) {
+                const pt = self.pointOnPage(self.drag_page, self.drag_sx + ox, self.drag_sy + oy);
+                const t = self.pageText(self.drag_page) orelse return;
+                const ch = t.hit(pt[0], pt[1], 0) orelse t.nearest(pt[0], pt[1]) orelse return;
+                self.sel = .{ .page = self.drag_page, .anchor = self.drag_char, .cursor = @intCast(ch) };
+                if (self.mode != .visual) {
+                    self.mode = .visual;
+                    self.modeChanged();
+                }
+                c.gtk_widget_queue_draw(self.area);
+            },
+            .ink => {
+                const pt = self.pointOnPage(self.stroke_page, self.drag_sx + ox, self.drag_sy + oy);
+                const size = self.lay.?.sizes[self.stroke_page];
+                self.stroke.append(self.gpa, .{
+                    .x = std.math.clamp(pt[0], 0, size.w),
+                    .y = std.math.clamp(pt[1], 0, size.h),
+                }) catch {};
+                c.gtk_widget_queue_draw(self.area);
+            },
+        }
     }
 
-    fn onDragEnd(_: ?*anyopaque, _: f64, _: f64, data: ?*anyopaque) callconv(.c) void {
+    fn onDragEnd(_: ?*anyopaque, ox: f64, oy: f64, data: ?*anyopaque) callconv(.c) void {
         const self: *Viewer = @ptrCast(@alignCast(data));
-        c.gtk_widget_set_cursor(self.area, null);
+        const moved = @abs(ox) + @abs(oy) > 3;
+        const wx = self.drag_sx + ox;
+        const wy = self.drag_sy + oy;
+        const mode = self.drag_mode;
+        self.drag_mode = .none;
+        self.cursor_name = null;
+        self.updateCursor(wx, wy);
+        if (self.multi_click) {
+            self.multi_click = false;
+            if (self.sel != null) if (self.listener.selection_done) |f| f(self.listener.ctx, wx, wy);
+            return;
+        }
+        switch (mode) {
+            .none => {},
+            .pan => if (!moved) self.clickEmpty(),
+            .select => if (moved and self.sel != null) {
+                if (self.listener.selection_done) |f| f(self.listener.ctx, wx, wy);
+            } else self.clickEmpty(),
+            .annot => {
+                if (self.mode == .visual) self.cancelMode();
+                self.selectAnnot(self.drag_id);
+                if (self.listener.annot_clicked) |f| f(self.listener.ctx, self.drag_id, wx, wy);
+            },
+            .ink => {
+                self.finishStroke();
+                c.gtk_widget_queue_draw(self.area);
+            },
+        }
+    }
+
+    /// Double-click selects a word, triple-click a line; right-click adds a note.
+    fn onClick(gesture: ?*c.GtkGestureClick, n: c_int, x: f64, y: f64, data: ?*anyopaque) callconv(.c) void {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        const button = c.gtk_gesture_single_get_current_button(@ptrCast(@alignCast(gesture)));
+        if (self.mode == .draw) return;
+        const pp = self.pageAtPoint(x, y) orelse return;
+        if (button == 3) {
+            if (self.listener.note_requested) |f| f(self.listener.ctx, .{
+                .page = pp.page,
+                .x = @max(0, pp.x - annotations.note_size / 2),
+                .y = @max(0, pp.y - annotations.note_size / 2),
+            });
+            return;
+        }
+        if (button != 1 or n < 2) return;
+        const t = self.pageText(pp.page) orelse return;
+        const ch = t.hit(pp.x, pp.y, 1.5) orelse return;
+        const r = if (n == 2) t.wordAt(ch) else t.lineAt(ch);
+        self.sel = .{ .page = pp.page, .anchor = @intCast(r[0]), .cursor = @intCast(r[1]) };
+        self.mode = .visual;
+        self.multi_click = true;
+        c.gtk_widget_queue_draw(self.area);
+        self.modeChanged();
     }
 
     fn onPinchBegin(gesture: ?*c.GtkGesture, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
@@ -769,6 +1353,84 @@ pub const Viewer = struct {
         self.zoomAt(self.pinch_base * scale, self.pinch_x, self.pinch_y);
     }
 };
+
+
+fn setRgb(cr: *c.cairo_t, color: u32, alpha: f64) void {
+    c.cairo_set_source_rgba(cr, rgb(@truncate(color >> 16)), rgb(@truncate(color >> 8)), rgb(@truncate(color)), alpha);
+}
+
+fn drawAnnot(cr: *c.cairo_t, a: annotations.Annot, left: f64, top: f64, s: f64, night: bool) void {
+    switch (a.kind) {
+        .highlight => {
+            c.cairo_save(cr);
+            // Multiply keeps the text crisp on paper; night pages are dark, so blend instead.
+            if (night) setRgb(cr, a.color, 0.42) else {
+                c.cairo_set_operator(cr, c.CAIRO_OPERATOR_MULTIPLY);
+                setRgb(cr, a.color, 1);
+            }
+            for (a.rects) |r| c.cairo_rectangle(cr, left + r.x1 * s, top + r.y1 * s, (r.x2 - r.x1) * s, (r.y2 - r.y1) * s);
+            c.cairo_fill(cr);
+            c.cairo_restore(cr);
+        },
+        .underline, .strikeout => {
+            setRgb(cr, a.color, 1);
+            c.cairo_set_line_width(cr, @max(1.0, 1.1 * s));
+            for (a.rects) |r| {
+                const y = if (a.kind == .underline) r.y2 - (r.y2 - r.y1) * 0.06 else (r.y1 + r.y2) / 2;
+                c.cairo_move_to(cr, left + r.x1 * s, top + y * s);
+                c.cairo_line_to(cr, left + r.x2 * s, top + y * s);
+            }
+            c.cairo_stroke(cr);
+        },
+        .note => if (a.rects.len > 0) {
+            const r = a.rects[0];
+            drawNoteIcon(cr, left + r.x1 * s, top + r.y1 * s, @max(12, annotations.note_size * s), a.color);
+        },
+        .ink => for (a.strokes) |st| drawStroke(cr, st, left, top, s, a.color),
+    }
+    if (a.contents.len > 0 and a.kind != .note) {
+        const b = a.bounds();
+        c.cairo_arc(cr, left + b.x2 * s + 2, top + b.y1 * s - 1, 4, 0, 2 * std.math.pi);
+        setRgb(cr, a.color, 1);
+        c.cairo_fill_preserve(cr);
+        c.cairo_set_source_rgba(cr, 1, 1, 1, 0.9);
+        c.cairo_set_line_width(cr, 1.5);
+        c.cairo_stroke(cr);
+    }
+}
+
+fn drawStroke(cr: *c.cairo_t, pts: []const annotations.Point, left: f64, top: f64, s: f64, color: u32) void {
+    if (pts.len == 0) return;
+    setRgb(cr, color, 0.95);
+    c.cairo_set_line_width(cr, @max(1.0, 2 * s));
+    c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
+    c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
+    c.cairo_move_to(cr, left + pts[0].x * s, top + pts[0].y * s);
+    if (pts.len == 1) c.cairo_rel_line_to(cr, 0.1, 0);
+    for (pts[1..]) |p| c.cairo_line_to(cr, left + p.x * s, top + p.y * s);
+    c.cairo_stroke(cr);
+}
+
+fn drawNoteIcon(cr: *c.cairo_t, x: f64, y: f64, size: f64, color: u32) void {
+    roundedRect(cr, x + 1, y + 2, size, size, size * 0.2);
+    c.cairo_set_source_rgba(cr, 0, 0, 0, 0.18);
+    c.cairo_fill(cr);
+    roundedRect(cr, x, y, size, size, size * 0.2);
+    setRgb(cr, color, 1);
+    c.cairo_fill_preserve(cr);
+    c.cairo_set_source_rgba(cr, 0, 0, 0, 0.3);
+    c.cairo_set_line_width(cr, 1);
+    c.cairo_stroke(cr);
+    c.cairo_set_source_rgba(cr, 1, 1, 1, 0.92);
+    c.cairo_set_line_width(cr, @max(1.0, size * 0.08));
+    c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
+    const rows = [_]f64{ 0.32, 0.5, 0.68 };
+    for (rows, 0..) |f, k| {
+        c.cairo_move_to(cr, x + size * 0.24, y + size * f);
+        c.cairo_line_to(cr, x + size * @as(f64, if (k == 2) 0.58 else 0.76), y + size * f);
+    }
+    c.cairo_stroke(cr);
+}
 
 fn snap(v: f64, dev: f64) f64 {
     return @round(v * dev) / dev;
@@ -797,4 +1459,8 @@ fn drawShadow(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, dark: bool) void {
         c.cairo_set_source_rgba(cr, 0, 0, 0, base / k);
         c.cairo_fill(cr);
     }
+}
+
+test "viewer api compiles" {
+    std.testing.refAllDecls(Viewer);
 }
