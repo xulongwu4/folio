@@ -1,0 +1,60 @@
+/* Folio styles, layered on libadwaita. */
+.command-bar {
+  background-color: rgb(30 30 36 / 94%);
+  color: rgb(255 255 255 / 92%);
+  border-radius: 16px;
+  padding: 10px 16px 9px 16px;
+  box-shadow: 0 0 0 1px rgb(255 255 255 / 6%), 0 2px 4px rgb(0 0 0 / 14%), 0 10px 32px rgb(0 0 0 / 30%);
+}
+
+.command-bar .prompt {
+  font-family: monospace;
+  font-weight: 800;
+  font-size: 1.15em;
+  color: var(--accent-color, #78aeed);
+}
+
+.command-bar text {
+  font-size: 1.1em;
+  color: white;
+  caret-color: white;
+  background: none;
+}
+
+.command-bar text selection {
+  background-color: rgb(120 174 237 / 45%);
+}
+
+.command-bar .hint {
+  font-size: 0.85em;
+  color: rgb(255 255 255 / 55%);
+}
+
+.page-pill {
+  padding: 5px 14px;
+  border-radius: 999px;
+  background-color: rgb(20 20 24 / 72%);
+  color: white;
+  font-weight: 700;
+  font-feature-settings: "tnum";
+}
+
+.outline-row {
+  padding: 2px 0;
+}
+
+/* Keep the outline readable under GTK_THEME overrides. */
+.outline {
+  padding: 6px;
+  background: none;
+}
+
+.outline > row {
+  border-radius: 8px;
+  padding: 7px 10px;
+  margin: 1px 0;
+}
+
+.outline .heading {
+  font-weight: 700;
+}

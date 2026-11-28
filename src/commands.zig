@@ -1,0 +1,174 @@
+//! Parser for the ":" command bar.
+const std = @import("std");
+
+pub const Theme = enum { system, light, dark };
+
+pub const Command = union(enum) {
+    none,
+    goto: u32,
+    /// Zoom in percent.
+    zoom: f64,
+    fit_width,
+    fit_page,
+    find: []const u8,
+    open: ?[]const u8,
+    reload,
+    outline,
+    recolor,
+    theme: Theme,
+    fullscreen,
+    help,
+    quit,
+    /// Known command with bad arguments; the payload is its usage text.
+    usage: []const u8,
+    unknown: []const u8,
+};
+
+pub const Spec = struct { name: []const u8, usage: []const u8 };
+
+pub const specs = [_]Spec{
+    .{ .name = "goto", .usage = "goto <page>" },
+    .{ .name = "zoom", .usage = "zoom <percent>" },
+    .{ .name = "fit", .usage = "fit width|page" },
+    .{ .name = "find", .usage = "find <text>" },
+    .{ .name = "open", .usage = "open [path]" },
+    .{ .name = "reload", .usage = "reload" },
+    .{ .name = "outline", .usage = "outline" },
+    .{ .name = "recolor", .usage = "recolor" },
+    .{ .name = "theme", .usage = "theme light|dark|system" },
+    .{ .name = "fullscreen", .usage = "fullscreen" },
+    .{ .name = "help", .usage = "help" },
+    .{ .name = "quit", .usage = "quit" },
+};
+
+const aliases = [_][2][]const u8{
+    .{ "q", "quit" },
+    .{ "page", "goto" },
+    .{ "toc", "outline" },
+    .{ "invert", "recolor" },
+};
+
+const eql = std.mem.eql;
+const startsWith = std.mem.startsWith;
+
+/// Resolve a command word: exact name, alias, or unique prefix.
+pub fn resolve(word: []const u8) ?*const Spec {
+    if (word.len == 0) return null;
+    for (&specs) |*s| if (eql(u8, s.name, word)) return s;
+    for (aliases) |a| if (eql(u8, a[0], word)) return resolve(a[1]);
+    var found: ?*const Spec = null;
+    for (&specs) |*s| if (startsWith(u8, s.name, word)) {
+        if (found != null) return null;
+        found = s;
+    };
+    return found;
+}
+
+pub fn parse(line: []const u8) Command {
+    const text = std.mem.trim(u8, line, " \t");
+    if (text.len == 0) return .none;
+    const split = std.mem.indexOfScalar(u8, text, ' ') orelse text.len;
+    const word = text[0..split];
+    const arg = std.mem.trim(u8, text[split..], " \t");
+    if (std.fmt.parseInt(u32, word, 10)) |n| return .{ .goto = n } else |_| {}
+
+    const spec = resolve(word) orelse return .{ .unknown = word };
+    const name = spec.name;
+    const usage: Command = .{ .usage = spec.usage };
+    if (eql(u8, name, "goto")) {
+        return .{ .goto = std.fmt.parseInt(u32, arg, 10) catch return usage };
+    }
+    if (eql(u8, name, "zoom")) {
+        const pct = std.fmt.parseFloat(f64, std.mem.trim(u8, arg, "% ")) catch return usage;
+        if (!(pct > 0)) return usage;
+        return .{ .zoom = pct };
+    }
+    if (eql(u8, name, "fit")) {
+        if (arg.len > 0 and startsWith(u8, "width", arg)) return .fit_width;
+        if (arg.len > 0 and startsWith(u8, "page", arg)) return .fit_page;
+        return usage;
+    }
+    if (eql(u8, name, "find")) return if (arg.len > 0) .{ .find = arg } else usage;
+    if (eql(u8, name, "open")) return .{ .open = if (arg.len > 0) arg else null };
+    if (eql(u8, name, "theme")) {
+        return .{ .theme = std.meta.stringToEnum(Theme, arg) orelse return usage };
+    }
+    if (eql(u8, name, "reload")) return .reload;
+    if (eql(u8, name, "outline")) return .outline;
+    if (eql(u8, name, "recolor")) return .recolor;
+    if (eql(u8, name, "fullscreen")) return .fullscreen;
+    if (eql(u8, name, "help")) return .help;
+    if (eql(u8, name, "quit")) return .quit;
+    unreachable;
+}
+
+/// Tab completion of the command word; null unless exactly one command matches.
+pub fn complete(input: []const u8) ?[]const u8 {
+    const word = std.mem.trimStart(u8, input, " ");
+    if (word.len == 0 or std.mem.indexOfScalar(u8, word, ' ') != null) return null;
+    var found: ?[]const u8 = null;
+    for (specs) |s| if (startsWith(u8, s.name, word)) {
+        if (found != null) return null;
+        found = s.name;
+    };
+    return found;
+}
+
+/// One-line help for the current input: usages of all matching commands.
+pub fn hint(input: []const u8, buf: []u8) [:0]const u8 {
+    const text = std.mem.trimStart(u8, input, " ");
+    const word = text[0 .. std.mem.indexOfScalar(u8, text, ' ') orelse text.len];
+    var len: usize = 0;
+    if (word.len > 0 and std.fmt.parseInt(u32, word, 10) != error.InvalidCharacter) {
+        len = append(buf, len, "Enter to go to that page");
+    } else {
+        const exact = if (word.len > 0) resolve(word) else null;
+        for (&specs) |*s| {
+            const match = if (text.len > word.len) exact == s else startsWith(u8, s.name, word) or exact == s;
+            if (!match) continue;
+            if (len > 0) len = append(buf, len, "   ·   ");
+            len = append(buf, len, s.usage);
+        }
+        if (len == 0) len = append(buf, len, "No matching command");
+    }
+    buf[len] = 0;
+    return buf[0..len :0];
+}
+
+fn append(buf: []u8, len: usize, s: []const u8) usize {
+    const n = @min(s.len, buf.len - 1 - len);
+    @memcpy(buf[len..][0..n], s[0..n]);
+    return len + n;
+}
+
+const testing = std.testing;
+
+test "page numbers and goto" {
+    try testing.expectEqual(Command{ .goto = 12 }, parse(" 12 "));
+    try testing.expectEqual(Command{ .goto = 7 }, parse("goto 7"));
+    try testing.expectEqualStrings("goto <page>", parse("goto x").usage);
+    try testing.expectEqual(Command.none, parse("   "));
+}
+
+test "zoom, fit and prefixes" {
+    try testing.expectEqual(Command{ .zoom = 150 }, parse("zoom 150%"));
+    try testing.expectEqual(Command{ .zoom = 80 }, parse("zo 80"));
+    try testing.expectEqual(Command.fit_page, parse("fit page"));
+    try testing.expectEqual(Command.fit_width, parse("fit w"));
+    try testing.expectEqualStrings("zoom <percent>", parse("zoom -3").usage);
+    try testing.expectEqualStrings("f", parse("f").unknown); // ambiguous
+    try testing.expectEqual(Command.quit, parse("q"));
+    try testing.expectEqual(Command{ .theme = .dark }, parse("theme dark"));
+    try testing.expectEqualStrings("hello world", parse("find hello world").find);
+    try testing.expectEqual(@as(?[]const u8, null), parse("open").open);
+}
+
+test "completion and hints" {
+    try testing.expectEqualStrings("fullscreen", complete("fu").?);
+    try testing.expectEqual(@as(?[]const u8, null), complete("f"));
+    try testing.expectEqual(@as(?[]const u8, null), complete("zoom 1"));
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("fit width|page   ·   find <text>   ·   fullscreen", hint("f", &buf));
+    try testing.expectEqualStrings("zoom <percent>", hint("zoom 12", &buf));
+    try testing.expectEqualStrings("No matching command", hint("xyz", &buf));
+}

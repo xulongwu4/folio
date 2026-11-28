@@ -1,0 +1,800 @@
+//! The document canvas: a GtkDrawingArea with its own smooth scrolling,
+//! zooming, background page rendering and search highlighting.
+const std = @import("std");
+const c = @import("c");
+const gtk = @import("gtk.zig");
+const layout = @import("layout.zig");
+const document = @import("document.zig");
+
+const Document = document.Document;
+const Match = document.Match;
+const ViewState = layout.ViewState;
+
+/// Space kept above a page when jumping to it.
+const page_pad: f64 = 12;
+/// Upper bound on the pixels of one rendered page (64 MiB of ARGB).
+const max_pixels: f64 = 16e6;
+const min_scale: f64 = 0.1;
+const max_scale: f64 = 8;
+/// Pixels moved per j/k press or wheel notch.
+const line_step: f64 = 64;
+/// One zoom step multiplies the scale by this factor.
+const zoom_step: f64 = 1.15;
+/// Logical pixels per point at 100% zoom (96 dpi).
+const unit_scale: f64 = 96.0 / 72.0;
+
+const Cached = struct {
+    surface: ?*c.cairo_surface_t = null,
+    px: f64 = 0,
+    recolor: bool = false,
+};
+
+pub const Listener = struct {
+    ctx: ?*anyopaque = null,
+    /// Page, zoom or search state changed.
+    changed: ?*const fn (?*anyopaque) void = null,
+    /// A search finished; the argument is the number of matches.
+    search_done: ?*const fn (?*anyopaque, usize) void = null,
+};
+
+pub const Viewer = struct {
+    gpa: std.mem.Allocator,
+    area: *c.GtkWidget,
+    listener: Listener = .{},
+
+    doc: ?*const Document = null,
+    lay: ?layout.Layout = null,
+    cache: []Cached = &.{},
+    scale: f64 = 1,
+    fit: layout.Fit = .width,
+    pending: ?ViewState = null,
+
+    view_w: f64 = 0,
+    view_h: f64 = 0,
+    dev: f64 = 1,
+    // Current and target scroll offsets, in content pixels.
+    x: f64 = 0,
+    y: f64 = 0,
+    tx: f64 = 0,
+    ty: f64 = 0,
+    // Kinetic velocity in pixels per second.
+    vx: f64 = 0,
+    vy: f64 = 0,
+    tick_id: c_uint = 0,
+    last_frame: i64 = 0,
+    bar_alpha: f64 = 0,
+    bar_hide_at: i64 = 0,
+    render_id: c_uint = 0,
+
+    recolor: bool = false,
+    dark: bool = false,
+    accent: [3]f64 = .{ 0.21, 0.52, 0.89 },
+
+    pointer_x: f64 = 0,
+    pointer_y: f64 = 0,
+    drag_x: f64 = 0,
+    drag_y: f64 = 0,
+    pinch_base: f64 = 1,
+    pinch_x: f64 = 0,
+    pinch_y: f64 = 0,
+
+    needle: ?[:0]u8 = null,
+    case_sensitive: bool = false,
+    matches: std.ArrayList(Match) = .empty,
+    current: ?usize = null,
+    search_id: c_uint = 0,
+    search_start: usize = 0,
+    search_scanned: usize = 0,
+
+    last_page: usize = std.math.maxInt(usize),
+    last_scale: f64 = 0,
+
+    /// The viewer frees itself when its drawing area is finalized.
+    pub fn create(gpa: std.mem.Allocator) !*Viewer {
+        const self = try gpa.create(Viewer);
+        const area: *c.GtkWidget = c.gtk_drawing_area_new();
+        self.* = .{ .gpa = gpa, .area = area };
+        c.gtk_widget_set_hexpand(area, 1);
+        c.gtk_widget_set_vexpand(area, 1);
+        c.gtk_widget_set_focusable(area, 1);
+        c.gtk_widget_set_overflow(area, c.GTK_OVERFLOW_HIDDEN);
+        c.gtk_drawing_area_set_draw_func(@ptrCast(@alignCast(area)), @ptrCast(&onDraw), self, null);
+        gtk.connect(area, "resize", &onResize, self);
+        c.g_object_weak_ref(@ptrCast(@alignCast(area)), @ptrCast(&onFinalized), self);
+
+        const scroll = c.gtk_event_controller_scroll_new(c.GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES | c.GTK_EVENT_CONTROLLER_SCROLL_KINETIC);
+        gtk.connect(scroll, "scroll", &onScroll, self);
+        gtk.connect(scroll, "decelerate", &onDecelerate, self);
+        c.gtk_widget_add_controller(area, scroll);
+
+        const motion = c.gtk_event_controller_motion_new();
+        gtk.connect(motion, "motion", &onMotion, self);
+        c.gtk_widget_add_controller(area, motion);
+
+        const drag = c.gtk_gesture_drag_new();
+        gtk.connect(drag, "drag-begin", &onDragBegin, self);
+        gtk.connect(drag, "drag-update", &onDragUpdate, self);
+        gtk.connect(drag, "drag-end", &onDragEnd, self);
+        c.gtk_widget_add_controller(area, @ptrCast(@alignCast(drag)));
+
+        const zoom = c.gtk_gesture_zoom_new();
+        gtk.connect(zoom, "begin", &onPinchBegin, self);
+        gtk.connect(zoom, "scale-changed", &onPinchScale, self);
+        c.gtk_widget_add_controller(area, @ptrCast(@alignCast(zoom)));
+        return self;
+    }
+
+    fn onFinalized(data: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        self.listener = .{};
+        self.setDocument(null, null);
+        self.matches.deinit(self.gpa);
+        self.gpa.destroy(self);
+    }
+
+    // ----- document -----
+
+    pub fn setDocument(self: *Viewer, doc: ?*const Document, st: ?ViewState) void {
+        self.clearSearch();
+        if (self.render_id != 0) {
+            _ = c.g_source_remove(self.render_id);
+            self.render_id = 0;
+        }
+        for (self.cache) |e| if (e.surface) |s| c.cairo_surface_destroy(s);
+        self.gpa.free(self.cache);
+        self.cache = &.{};
+        if (self.lay) |*l| l.deinit(self.gpa);
+        self.lay = null;
+        self.doc = doc;
+        self.x = 0;
+        self.y = 0;
+        self.tx = 0;
+        self.ty = 0;
+        self.vx = 0;
+        self.vy = 0;
+        self.last_page = std.math.maxInt(usize);
+        if (doc) |d| load: {
+            self.lay = layout.Layout.init(self.gpa, d.sizes) catch break :load;
+            self.cache = self.gpa.alloc(Cached, d.sizes.len) catch {
+                self.lay.?.deinit(self.gpa);
+                self.lay = null;
+                break :load;
+            };
+            @memset(self.cache, .{});
+            const s = st orelse ViewState{};
+            if (self.view_w > 0) self.applyState(s) else self.pending = s;
+        }
+        c.gtk_widget_queue_draw(self.area);
+        self.scheduleRender();
+        self.notify();
+    }
+
+    pub fn pageCount(self: *const Viewer) usize {
+        return if (self.lay) |l| l.count() else 0;
+    }
+
+    pub fn currentPage(self: *const Viewer) usize {
+        const lay = self.lay orelse return 0;
+        const max_y = self.maxY();
+        if (max_y > 0 and self.ty >= max_y - 1) return lay.count() - 1;
+        return lay.pageAt(self.ty + page_pad + 1, self.scale);
+    }
+
+    pub fn zoomPercent(self: *const Viewer) f64 {
+        return self.scale / unit_scale * 100;
+    }
+
+    /// Reading position, for the session file and reloads.
+    pub fn state(self: *const Viewer) ViewState {
+        if (self.pending) |p| return p;
+        const lay = self.lay orelse return .{};
+        const p = self.currentPage();
+        const h = lay.height(p, self.scale);
+        const frac = std.math.clamp((self.ty + page_pad - lay.top(p, self.scale)) / h, 0, 1);
+        return .{ .page = @intCast(p), .frac = frac, .scale = self.scale, .fit = self.fit };
+    }
+
+    fn applyState(self: *Viewer, st: ViewState) void {
+        const lay = self.lay orelse return;
+        const p: usize = @min(st.page, lay.count() - 1);
+        self.fit = st.fit;
+        self.scale = std.math.clamp(switch (st.fit) {
+            .none => st.scale,
+            .width => lay.fitWidthScale(self.view_w),
+            .page => lay.fitPageScale(p, self.view_w, self.view_h),
+        }, min_scale, max_scale);
+        self.ty = lay.top(p, self.scale) + st.frac * lay.height(p, self.scale) - page_pad;
+        self.tx = self.maxX() / 2;
+        self.clampTargets();
+        self.x = self.tx;
+        self.y = self.ty;
+        self.vx = 0;
+        self.vy = 0;
+        self.afterMove();
+    }
+
+    // ----- geometry -----
+
+    fn maxX(self: *const Viewer) f64 {
+        const lay = self.lay orelse return 0;
+        return @max(0, lay.contentWidth(self.scale) - self.view_w);
+    }
+
+    fn maxY(self: *const Viewer) f64 {
+        const lay = self.lay orelse return 0;
+        return @max(0, lay.contentHeight(self.scale) - self.view_h);
+    }
+
+    /// Content x of the left edge of page i; pages are centered.
+    fn pageLeft(self: *const Viewer, i: usize) f64 {
+        const lay = self.lay.?;
+        const span = @max(self.view_w, lay.contentWidth(self.scale));
+        return (span - lay.width(i, self.scale)) / 2;
+    }
+
+    fn clampTargets(self: *Viewer) void {
+        self.tx = std.math.clamp(self.tx, 0, self.maxX());
+        self.ty = std.math.clamp(self.ty, 0, self.maxY());
+    }
+
+    fn visibleRange(self: *const Viewer) [2]usize {
+        const lay = self.lay.?;
+        const first = lay.pageAt(self.y, self.scale);
+        var last = first;
+        while (last + 1 < lay.count() and lay.top(last + 1, self.scale) < self.y + self.view_h) last += 1;
+        return .{ first, last };
+    }
+
+    // ----- movement -----
+
+    fn moveTo(self: *Viewer, x: f64, y: f64, animate: bool) void {
+        if (self.lay == null) return;
+        self.tx = x;
+        self.ty = y;
+        self.clampTargets();
+        if (!animate) {
+            self.x = self.tx;
+            self.y = self.ty;
+        }
+        self.showBar();
+        self.afterMove();
+    }
+
+    fn afterMove(self: *Viewer) void {
+        self.ensureTick();
+        c.gtk_widget_queue_draw(self.area);
+        self.scheduleRender();
+        const p = self.currentPage();
+        if (p != self.last_page or self.scale != self.last_scale) {
+            self.last_page = p;
+            self.last_scale = self.scale;
+            self.notify();
+        }
+    }
+
+    fn notify(self: *Viewer) void {
+        if (self.listener.changed) |f| f(self.listener.ctx);
+    }
+
+    fn showBar(self: *Viewer) void {
+        self.bar_alpha = 1;
+        self.bar_hide_at = c.g_get_monotonic_time() + 900 * std.time.us_per_ms;
+    }
+
+    fn ensureTick(self: *Viewer) void {
+        if (self.tick_id == 0) self.tick_id = c.gtk_widget_add_tick_callback(self.area, @ptrCast(&onTick), self, null);
+    }
+
+    pub fn scrollLines(self: *Viewer, dx: f64, dy: f64) void {
+        self.moveTo(self.tx + dx * line_step, self.ty + dy * line_step, true);
+    }
+
+    /// Scroll by a fraction of the viewport height, keeping a little overlap.
+    pub fn scrollScreens(self: *Viewer, f: f64) void {
+        self.moveTo(self.tx, self.ty + f * @max(self.view_h - 48, self.view_h * 0.5), true);
+    }
+
+    pub fn gotoPage(self: *Viewer, page: usize) void {
+        const lay = self.lay orelse return;
+        const p = @min(page, lay.count() - 1);
+        self.moveTo(self.tx, lay.top(p, self.scale) - page_pad, true);
+    }
+
+    /// Jump to y points below the top of a page (outline targets).
+    pub fn gotoPoint(self: *Viewer, page: usize, y: f64) void {
+        const lay = self.lay orelse return;
+        const p = @min(page, lay.count() - 1);
+        self.moveTo(self.tx, lay.top(p, self.scale) + y * self.scale - 2 * page_pad, true);
+    }
+
+    pub fn gotoEnd(self: *Viewer) void {
+        self.moveTo(self.tx, self.maxY(), true);
+    }
+
+    pub fn nextPage(self: *Viewer, n: usize) void {
+        self.gotoPage(self.currentPage() +| n);
+    }
+
+    pub fn prevPage(self: *Viewer, n: usize) void {
+        self.gotoPage(self.currentPage() -| n);
+    }
+
+    // ----- zoom -----
+
+    /// Set the scale while keeping the content point under (ax, ay) fixed.
+    fn zoomAt(self: *Viewer, new_scale: f64, ax: f64, ay: f64) void {
+        const lay = self.lay orelse return;
+        const ns = std.math.clamp(new_scale, min_scale, max_scale);
+        // Anchor on the settled position so repeated presses compose.
+        self.x = self.tx;
+        self.y = self.ty;
+        const p = lay.pageAt(self.y + ay, self.scale);
+        const fy = (self.y + ay - lay.top(p, self.scale)) / lay.height(p, self.scale);
+        const fx = (self.x + ax - self.pageLeft(p)) / lay.width(p, self.scale);
+        self.scale = ns;
+        self.tx = self.pageLeft(p) + fx * lay.width(p, ns) - ax;
+        self.ty = lay.top(p, ns) + fy * lay.height(p, ns) - ay;
+        self.clampTargets();
+        self.x = self.tx;
+        self.y = self.ty;
+        self.vx = 0;
+        self.vy = 0;
+        self.showBar();
+        self.afterMove();
+    }
+
+    pub fn zoomBy(self: *Viewer, steps: f64) void {
+        self.fit = .none;
+        self.zoomAt(self.scale * std.math.pow(f64, zoom_step, steps), self.view_w / 2, self.view_h / 2);
+    }
+
+    pub fn setZoomPercent(self: *Viewer, pct: f64) void {
+        self.fit = .none;
+        self.zoomAt(pct / 100 * unit_scale, self.view_w / 2, self.view_h / 2);
+    }
+
+    pub fn setFit(self: *Viewer, fit: layout.Fit) void {
+        if (self.lay == null) return;
+        var st = self.state();
+        st.fit = fit;
+        if (fit == .page) st.frac = 0;
+        self.applyState(st);
+    }
+
+    pub fn setRecolor(self: *Viewer, on: bool) void {
+        self.recolor = on;
+        c.gtk_widget_queue_draw(self.area);
+        self.scheduleRender();
+    }
+
+    pub fn setStyle(self: *Viewer, dark: bool, accent: [3]f64) void {
+        self.dark = dark;
+        self.accent = accent;
+        c.gtk_widget_queue_draw(self.area);
+    }
+
+    // ----- rendering -----
+
+    fn wantPx(self: *const Viewer, i: usize) f64 {
+        const s = self.lay.?.sizes[i];
+        const px = self.scale * self.dev;
+        const area = s.w * s.h * px * px;
+        return if (area > max_pixels) @sqrt(max_pixels / (s.w * s.h)) else px;
+    }
+
+    fn needsRender(self: *const Viewer, i: usize) bool {
+        const e = self.cache[i];
+        return e.surface == null or @abs(e.px - self.wantPx(i)) > 1e-6 or e.recolor != self.recolor;
+    }
+
+    fn scheduleRender(self: *Viewer) void {
+        if (self.render_id == 0 and self.lay != null and self.view_h > 0)
+            self.render_id = c.g_idle_add_full(c.G_PRIORITY_DEFAULT_IDLE, @ptrCast(&onRenderIdle), self, null);
+    }
+
+    fn renderPage(self: *Viewer, i: usize) void {
+        const px = self.wantPx(i);
+        const surf = self.doc.?.render(i, px, self.recolor);
+        if (self.cache[i].surface) |old| c.cairo_surface_destroy(old);
+        self.cache[i] = .{ .surface = surf, .px = px, .recolor = self.recolor };
+        c.gtk_widget_queue_draw(self.area);
+    }
+
+    /// Render one page per idle call: visible pages, then neighbours.
+    /// When everything is current, drop pages far from the viewport.
+    fn onRenderIdle(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        const n = self.pageCount();
+        const r = self.visibleRange();
+        var i = r[0];
+        while (i <= r[1]) : (i += 1) if (self.needsRender(i)) {
+            self.renderPage(i);
+            return 1;
+        };
+        if (r[1] + 1 < n and self.needsRender(r[1] + 1)) {
+            self.renderPage(r[1] + 1);
+            return 1;
+        }
+        if (r[0] > 0 and self.needsRender(r[0] - 1)) {
+            self.renderPage(r[0] - 1);
+            return 1;
+        }
+        for (self.cache, 0..) |*e, k| if (e.surface != null and (k + 2 < r[0] or k > r[1] + 2)) {
+            c.cairo_surface_destroy(e.surface.?);
+            e.* = .{};
+        };
+        self.render_id = 0;
+        return 0;
+    }
+
+    fn onDraw(_: ?*anyopaque, cr: *c.cairo_t, _: c_int, _: c_int, data: ?*anyopaque) callconv(.c) void {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        if (c.gtk_widget_get_native(self.area)) |native| {
+            if (c.gtk_native_get_surface(native)) |surface| {
+                const dev = c.gdk_surface_get_scale(surface);
+                if (dev > 0 and dev != self.dev) {
+                    self.dev = dev;
+                    self.scheduleRender();
+                }
+            }
+        }
+        self.draw(cr);
+    }
+
+    fn draw(self: *Viewer, cr: *c.cairo_t) void {
+        if (self.dark) c.cairo_set_source_rgb(cr, 0.118, 0.118, 0.129) else c.cairo_set_source_rgb(cr, 0.871, 0.871, 0.886);
+        c.cairo_paint(cr);
+        const lay = self.lay orelse return;
+        const s = self.scale;
+        const d = self.dev;
+        const r = self.visibleRange();
+        var i = r[0];
+        while (i <= r[1]) : (i += 1) {
+            const left = self.pageLeft(i) - self.x;
+            const top = lay.top(i, s) - self.y;
+            const x0 = snap(left, d);
+            const y0 = snap(top, d);
+            const w = snap(left + lay.width(i, s), d) - x0;
+            const h = snap(top + lay.height(i, s), d) - y0;
+            drawShadow(cr, x0, y0, w, h, self.dark);
+
+            const e = self.cache[i];
+            if (e.surface) |surf| {
+                c.cairo_save(cr);
+                c.cairo_rectangle(cr, x0, y0, w, h);
+                c.cairo_clip(cr);
+                c.cairo_translate(cr, x0, y0);
+                const k = s / e.px;
+                c.cairo_scale(cr, k, k);
+                c.cairo_set_source_surface(cr, surf, 0, 0);
+                c.cairo_pattern_set_filter(c.cairo_get_source(cr), c.CAIRO_FILTER_GOOD);
+                c.cairo_paint(cr);
+                c.cairo_restore(cr);
+            } else {
+                const paper = if (self.recolor) document.night_paper else [3]u8{ 255, 255, 255 };
+                c.cairo_set_source_rgb(cr, rgb(paper[0]), rgb(paper[1]), rgb(paper[2]));
+                c.cairo_rectangle(cr, x0, y0, w, h);
+                c.cairo_fill(cr);
+            }
+            self.drawMatches(cr, i, left, top);
+        }
+        self.drawScrollbar(cr, lay);
+    }
+
+    fn drawMatches(self: *Viewer, cr: *c.cairo_t, page: usize, left: f64, top: f64) void {
+        const s = self.scale;
+        const a = self.accent;
+        for (self.matches.items, 0..) |m, k| {
+            if (m.page != page) continue;
+            const x = left + m.x1 * s - 1;
+            const y = top + m.y1 * s - 1;
+            const w = (m.x2 - m.x1) * s + 2;
+            const h = (m.y2 - m.y1) * s + 2;
+            roundedRect(cr, x, y, w, h, 2.5);
+            if (self.current == k) {
+                c.cairo_set_source_rgba(cr, a[0], a[1], a[2], 0.35);
+                c.cairo_fill_preserve(cr);
+                c.cairo_set_source_rgba(cr, a[0], a[1], a[2], 0.95);
+                c.cairo_set_line_width(cr, 1.5);
+                c.cairo_stroke(cr);
+            } else {
+                c.cairo_set_source_rgba(cr, 1.0, 0.84, 0.0, 0.38);
+                c.cairo_fill(cr);
+            }
+        }
+    }
+
+    fn drawScrollbar(self: *Viewer, cr: *c.cairo_t, lay: layout.Layout) void {
+        const ch = lay.contentHeight(self.scale);
+        if (self.bar_alpha <= 0 or ch <= self.view_h) return;
+        const thumb = @max(36, self.view_h * self.view_h / ch);
+        const avail = self.view_h - thumb - 8;
+        const y = 4 + avail * std.math.clamp(self.y / (ch - self.view_h), 0, 1);
+        roundedRect(cr, self.view_w - 10, y, 6, thumb, 3);
+        const g: f64 = if (self.dark) 1 else 0;
+        c.cairo_set_source_rgba(cr, g, g, g, 0.42 * self.bar_alpha);
+        c.cairo_fill(cr);
+    }
+
+    // ----- search -----
+
+    /// Start an incremental search. Uppercase in the needle makes it case sensitive.
+    pub fn search(self: *Viewer, needle: []const u8) void {
+        self.clearSearch();
+        if (needle.len == 0 or self.lay == null) return;
+        self.needle = self.gpa.dupeSentinel(u8, needle, 0) catch return;
+        self.case_sensitive = for (needle) |ch| {
+            if (std.ascii.isUpper(ch)) break true;
+        } else false;
+        self.search_start = self.currentPage();
+        self.search_scanned = 0;
+        self.search_id = c.g_idle_add_full(c.G_PRIORITY_DEFAULT_IDLE, @ptrCast(&onSearchIdle), self, null);
+        self.notify();
+    }
+
+    pub fn clearSearch(self: *Viewer) void {
+        if (self.search_id != 0) _ = c.g_source_remove(self.search_id);
+        self.search_id = 0;
+        if (self.needle) |n| self.gpa.free(n);
+        const had = self.needle != null;
+        self.needle = null;
+        self.matches.clearRetainingCapacity();
+        self.current = null;
+        if (had) {
+            c.gtk_widget_queue_draw(self.area);
+            self.notify();
+        }
+    }
+
+    pub fn hasSearch(self: *const Viewer) bool {
+        return self.needle != null;
+    }
+
+    pub fn searching(self: *const Viewer) bool {
+        return self.search_id != 0;
+    }
+
+    pub fn matchCount(self: *const Viewer) usize {
+        return self.matches.items.len;
+    }
+
+    /// Scan pages for about 8 ms per idle call, starting at the current page.
+    fn onSearchIdle(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        const t0 = c.g_get_monotonic_time();
+        const n = self.pageCount();
+        var found: std.ArrayList(Match) = .empty;
+        defer found.deinit(self.gpa);
+        while (self.search_scanned < n) {
+            const p = (self.search_start + self.search_scanned) % n;
+            self.search_scanned += 1;
+            found.clearRetainingCapacity();
+            self.doc.?.find(self.gpa, @intCast(p), self.needle.?, self.case_sensitive, &found) catch {};
+            if (found.items.len > 0) {
+                var pos = self.matches.items.len;
+                while (pos > 0 and self.matches.items[pos - 1].page > p) pos -= 1;
+                self.matches.insertSlice(self.gpa, pos, found.items) catch {};
+                if (self.current) |*cur| {
+                    if (pos <= cur.*) cur.* += found.items.len;
+                } else {
+                    self.current = pos;
+                    self.revealMatch();
+                }
+            }
+            if (c.g_get_monotonic_time() - t0 > 8 * std.time.us_per_ms) break;
+        }
+        c.gtk_widget_queue_draw(self.area);
+        if (self.search_scanned < n) {
+            self.notify();
+            return 1;
+        }
+        self.search_id = 0;
+        self.notify();
+        if (self.listener.search_done) |f| f(self.listener.ctx, self.matches.items.len);
+        return 0;
+    }
+
+    pub fn currentMatch(self: *const Viewer) ?usize {
+        return self.current;
+    }
+
+    pub fn nextMatch(self: *Viewer, forward: bool, n: usize) void {
+        const len = self.matches.items.len;
+        if (len == 0) return;
+        if (self.current) |cur| {
+            const step = n % len;
+            self.current = if (forward) (cur + step) % len else (cur + len - step) % len;
+        } else {
+            const p = self.currentPage();
+            var idx: usize = 0;
+            while (idx < len and self.matches.items[idx].page < p) idx += 1;
+            self.current = idx % len;
+        }
+        self.revealMatch();
+        c.gtk_widget_queue_draw(self.area);
+        self.notify();
+    }
+
+    /// Scroll so the current match is comfortably inside the viewport.
+    fn revealMatch(self: *Viewer) void {
+        const lay = self.lay orelse return;
+        const m = self.matches.items[self.current orelse return];
+        const s = self.scale;
+        const mx = self.pageLeft(m.page) + m.x1 * s;
+        const my = lay.top(m.page, s) + m.y1 * s;
+        const mw = (m.x2 - m.x1) * s;
+        const mh = (m.y2 - m.y1) * s;
+        var tx = self.tx;
+        var ty = self.ty;
+        if (my < ty + page_pad or my + mh > ty + self.view_h - page_pad) ty = my - self.view_h / 3;
+        if (mx < tx or mx + mw > tx + self.view_w) tx = mx - self.view_w / 3;
+        self.moveTo(tx, ty, true);
+    }
+
+    // ----- GTK callbacks -----
+
+    fn onResize(_: ?*anyopaque, w: c_int, h: c_int, data: ?*anyopaque) callconv(.c) void {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        self.view_w = @floatFromInt(w);
+        self.view_h = @floatFromInt(h);
+        if (self.lay == null) return;
+        if (self.pending) |st| {
+            self.pending = null;
+            self.applyState(st);
+        } else if (self.fit != .none) {
+            self.applyState(self.state());
+        } else {
+            self.clampTargets();
+            self.x = self.tx;
+            self.y = self.ty;
+            self.afterMove();
+        }
+    }
+
+    fn onTick(_: ?*anyopaque, clock: ?*c.GdkFrameClock, data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        const now = c.gdk_frame_clock_get_frame_time(clock);
+        const dt: f64 = if (self.last_frame == 0) 1.0 / 60.0 else @min(0.05, @as(f64, @floatFromInt(now - self.last_frame)) / 1e6);
+        self.last_frame = now;
+        var busy = false;
+
+        if (self.vx != 0 or self.vy != 0) {
+            self.tx += self.vx * dt;
+            self.ty += self.vy * dt;
+            self.clampTargets();
+            self.x = self.tx;
+            self.y = self.ty;
+            const f = @exp(-dt * 3.5);
+            self.vx *= f;
+            self.vy *= f;
+            if (std.math.hypot(self.vx, self.vy) < 20) {
+                self.vx = 0;
+                self.vy = 0;
+            }
+            self.showBar();
+            busy = true;
+        }
+        const k = 1 - @exp(-dt * 18);
+        if (@abs(self.tx - self.x) < 0.5) self.x = self.tx else {
+            self.x += (self.tx - self.x) * k;
+            busy = true;
+        }
+        if (@abs(self.ty - self.y) < 0.5) self.y = self.ty else {
+            self.y += (self.ty - self.y) * k;
+            busy = true;
+        }
+        if (c.g_get_monotonic_time() > self.bar_hide_at) self.bar_alpha = @max(0, self.bar_alpha - dt * 4);
+        if (self.bar_alpha > 0) busy = true;
+
+        c.gtk_widget_queue_draw(self.area);
+        self.scheduleRender();
+        const p = self.currentPage();
+        if (p != self.last_page) {
+            self.last_page = p;
+            self.notify();
+        }
+        if (busy) return 1;
+        self.tick_id = 0;
+        self.last_frame = 0;
+        return 0;
+    }
+
+    fn onScroll(ctrl: ?*c.GtkEventControllerScroll, dx_in: f64, dy_in: f64, data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        self.vx = 0;
+        self.vy = 0;
+        const wheel = c.gtk_event_controller_scroll_get_unit(ctrl) == c.GDK_SCROLL_UNIT_WHEEL;
+        const mods = c.gtk_event_controller_get_current_event_state(@ptrCast(@alignCast(ctrl)));
+        if (mods & c.GDK_CONTROL_MASK != 0) {
+            const f = if (wheel) std.math.pow(f64, zoom_step, -dy_in) else @exp(-dy_in * 0.01);
+            self.fit = .none;
+            self.zoomAt(self.scale * f, self.pointer_x, self.pointer_y);
+            return 1;
+        }
+        var dx = dx_in;
+        var dy = dy_in;
+        if (mods & c.GDK_SHIFT_MASK != 0 and dx == 0) {
+            dx = dy;
+            dy = 0;
+        }
+        if (wheel) self.moveTo(self.tx + dx * line_step, self.ty + dy * line_step, true) else self.moveTo(self.tx + dx, self.ty + dy, false);
+        return 1;
+    }
+
+    fn onDecelerate(_: ?*anyopaque, vx: f64, vy: f64, data: ?*anyopaque) callconv(.c) void {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        self.vx = vx;
+        self.vy = vy;
+        self.ensureTick();
+    }
+
+    fn onMotion(_: ?*anyopaque, x: f64, y: f64, data: ?*anyopaque) callconv(.c) void {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        self.pointer_x = x;
+        self.pointer_y = y;
+    }
+
+    fn onDragBegin(_: ?*anyopaque, _: f64, _: f64, data: ?*anyopaque) callconv(.c) void {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        self.drag_x = self.tx;
+        self.drag_y = self.ty;
+        self.vx = 0;
+        self.vy = 0;
+        _ = c.gtk_widget_grab_focus(self.area);
+    }
+
+    fn onDragUpdate(_: ?*anyopaque, ox: f64, oy: f64, data: ?*anyopaque) callconv(.c) void {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        if (@abs(ox) + @abs(oy) > 2) c.gtk_widget_set_cursor_from_name(self.area, "grabbing");
+        self.moveTo(self.drag_x - ox, self.drag_y - oy, false);
+    }
+
+    fn onDragEnd(_: ?*anyopaque, _: f64, _: f64, data: ?*anyopaque) callconv(.c) void {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        c.gtk_widget_set_cursor(self.area, null);
+    }
+
+    fn onPinchBegin(gesture: ?*c.GtkGesture, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        self.pinch_base = self.scale;
+        if (c.gtk_gesture_get_bounding_box_center(gesture, &self.pinch_x, &self.pinch_y) == 0) {
+            self.pinch_x = self.view_w / 2;
+            self.pinch_y = self.view_h / 2;
+        }
+    }
+
+    fn onPinchScale(_: ?*anyopaque, scale: f64, data: ?*anyopaque) callconv(.c) void {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        self.fit = .none;
+        self.zoomAt(self.pinch_base * scale, self.pinch_x, self.pinch_y);
+    }
+};
+
+fn snap(v: f64, dev: f64) f64 {
+    return @round(v * dev) / dev;
+}
+
+fn rgb(v: u8) f64 {
+    return @as(f64, @floatFromInt(v)) / 255;
+}
+
+fn roundedRect(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, r: f64) void {
+    const pi: f64 = std.math.pi;
+    c.cairo_new_sub_path(cr);
+    c.cairo_arc(cr, x + w - r, y + r, r, -pi / 2, 0);
+    c.cairo_arc(cr, x + w - r, y + h - r, r, 0, pi / 2);
+    c.cairo_arc(cr, x + r, y + h - r, r, pi / 2, pi);
+    c.cairo_arc(cr, x + r, y + r, r, pi, 3 * pi / 2);
+    c.cairo_close_path(cr);
+}
+
+/// Soft layered shadow under a page.
+fn drawShadow(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, dark: bool) void {
+    const base: f64 = if (dark) 0.22 else 0.07;
+    var k: f64 = 1;
+    while (k <= 6) : (k += 1) {
+        roundedRect(cr, x - k, y - k + 2, w + 2 * k, h + 2 * k, k + 1);
+        c.cairo_set_source_rgba(cr, 0, 0, 0, base / k);
+        c.cairo_fill(cr);
+    }
+}
