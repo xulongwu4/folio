@@ -4,6 +4,7 @@ const c = @import("c");
 const layout = @import("layout.zig");
 const text = @import("text.zig");
 const annotations = @import("annotations.zig");
+const freetext = @import("freetext.zig");
 const Annot = annotations.Annot;
 
 pub const OutlineItem = struct {
@@ -30,7 +31,7 @@ pub const night_ink = [3]u8{ 0xdc, 0xdc, 0xe2 };
 /// Native annotation types that Folio draws and edits itself.
 const own_annots: c.PopplerRenderAnnotsFlags = c.POPPLER_RENDER_ANNOTS_TEXT | c.POPPLER_RENDER_ANNOTS_HIGHLIGHT |
     c.POPPLER_RENDER_ANNOTS_UNDERLINE | c.POPPLER_RENDER_ANNOTS_STRIKEOUT | c.POPPLER_RENDER_ANNOTS_INK |
-    c.POPPLER_RENDER_ANNOTS_POPUP;
+    c.POPPLER_RENDER_ANNOTS_POPUP | c.POPPLER_RENDER_ANNOTS_FREETEXT;
 const render_flags: c.PopplerRenderAnnotsFlags = c.POPPLER_RENDER_ANNOTS_ALL & ~own_annots;
 
 fn ownKind(annot: *c.PopplerAnnot) ?annotations.Kind {
@@ -40,6 +41,7 @@ fn ownKind(annot: *c.PopplerAnnot) ?annotations.Kind {
         c.POPPLER_ANNOT_STRIKE_OUT => .strikeout,
         c.POPPLER_ANNOT_TEXT => .note,
         c.POPPLER_ANNOT_INK => .ink,
+        c.POPPLER_ANNOT_FREE_TEXT => .freetext,
         else => null,
     };
 }
@@ -249,8 +251,9 @@ pub const Document = struct {
                 const annot: *c.PopplerAnnot = m.annot orelse continue;
                 const kind = ownKind(annot) orelse continue;
                 var a: Annot = .{ .kind = kind, .page = @intCast(pi), .color = annotations.colorFor(kind, 0) };
-                if (c.poppler_annot_get_color(annot)) |col| {
-                    a.color = (@as(u32, col.*.red >> 8) << 16) | (@as(u32, col.*.green >> 8) << 8) | (col.*.blue >> 8);
+                const fill = c.poppler_annot_get_color(annot);
+                if (fill) |col| {
+                    a.color = fromPoppler(col.*);
                     c.g_free(col);
                 }
                 var rects: std.ArrayList(text.Rect) = .empty;
@@ -294,6 +297,25 @@ pub const Document = struct {
                             for (st, 0..) |*pt, j| pt.* = .{ .x = pts[j].x, .y = h - pts[j].y };
                             try strokes.append(gpa, st);
                         }
+                    },
+                    .freetext => {
+                        const ft: *c.PopplerAnnotFreeText = @ptrCast(annot);
+                        const x1 = @min(m.area.x1, m.area.x2);
+                        const x2 = @max(m.area.x1, m.area.x2);
+                        try rects.append(gpa, .{ .x1 = x1, .y1 = h - @max(m.area.y1, m.area.y2), .x2 = x2, .y2 = h - @min(m.area.y1, m.area.y2) });
+                        // Keep the line breaks of the box as it is in the PDF.
+                        a.width = @max(freetext.min_width, x2 - x1);
+                        a.color = annotations.text_black;
+                        if (c.poppler_annot_free_text_get_font_color(ft)) |col| {
+                            a.color = fromPoppler(col.*);
+                            c.g_free(col);
+                        }
+                        if (c.poppler_annot_free_text_get_font_desc(ft)) |fd| {
+                            if (fd.*.size_pt > 0) a.font_size = std.math.clamp(fd.*.size_pt, 4, 144);
+                            c.poppler_font_description_free(fd);
+                        }
+                        var bw: f64 = 0;
+                        a.box = if (fill != null) .fill else if (c.poppler_annot_get_border_width(annot, &bw) != 0 and bw > 0) .border else .none;
                     },
                 }
                 const contents = c.poppler_annot_get_contents(annot);
@@ -370,14 +392,23 @@ pub const Document = struct {
                 },
                 .note => c.poppler_annot_text_new(self.doc, &rect) orelse continue,
                 .ink => c.poppler_annot_ink_new(self.doc, &rect) orelse continue,
+                .freetext => c.poppler_annot_free_text_new(self.doc, &rect) orelse continue,
             };
             defer c.g_object_unref(annot);
-            var color = c.PopplerColor{
-                .red = @intCast(((a.color >> 16) & 0xff) * 257),
-                .green = @intCast(((a.color >> 8) & 0xff) * 257),
-                .blue = @intCast((a.color & 0xff) * 257),
-            };
-            c.poppler_annot_set_color(annot, &color);
+            var color = toPoppler(a.color);
+            if (a.kind == .freetext) {
+                // The font color draws the text and border; the annotation
+                // color is the fill.
+                const ft: *c.PopplerAnnotFreeText = @ptrCast(annot);
+                const fd = c.poppler_font_description_new(freetext.font_family);
+                defer c.poppler_font_description_free(fd);
+                fd.*.size_pt = a.font_size;
+                c.poppler_annot_free_text_set_font_desc(ft, fd);
+                c.poppler_annot_free_text_set_font_color(ft, &color);
+                var tint = toPoppler(annotations.tintOf(a.color));
+                c.poppler_annot_set_color(annot, if (a.box == .fill) &tint else null);
+                c.poppler_annot_set_border_width(annot, if (a.box == .border) 1 else 0);
+            } else c.poppler_annot_set_color(annot, &color);
             if (a.contents.len > 0) {
                 const z = try gpa.dupeSentinel(u8, a.contents, 0);
                 defer gpa.free(z);
@@ -401,6 +432,18 @@ pub const Document = struct {
         }
     }
 };
+
+fn toPoppler(color: u32) c.PopplerColor {
+    return .{
+        .red = @intCast(((color >> 16) & 0xff) * 257),
+        .green = @intCast(((color >> 8) & 0xff) * 257),
+        .blue = @intCast((color & 0xff) * 257),
+    };
+}
+
+fn fromPoppler(col: c.PopplerColor) u32 {
+    return (@as(u32, col.red >> 8) << 16) | (@as(u32, col.green >> 8) << 8) | (col.blue >> 8);
+}
 
 /// Night mode: map luminance from white..black to night_paper..night_ink,
 /// keeping some of the hue of colored content.

@@ -65,6 +65,7 @@ pub const Action = union(enum) {
     escape,
     visual,
     add_note,
+    add_text,
     draw,
     toggle_annotations,
     delete_annot,
@@ -210,6 +211,7 @@ fn plainKey(key: Key, n: u32, counted: bool) ?Action {
         'q' => .close_pane,
         'v' => .visual,
         'c' => .add_note,
+        'T' => .add_text,
         'D' => .draw,
         'A' => .toggle_annotations,
         'd' => .delete_annot,
@@ -341,6 +343,7 @@ test "annotation keys" {
     try testing.expectEqual(Action{ .redo = 1 }, km.feed(.{ .char = 'r', .ctrl = true }).?);
     try testing.expectEqual(Action.write, km.feed(.{ .char = 's', .ctrl = true }).?);
     try testing.expectEqual(Action.visual, feedAll(&km, "v").?);
+    try testing.expectEqual(Action.add_text, feedAll(&km, "T").?);
     try testing.expectEqual(Action.delete_annot, km.feed(.{ .special = .delete }).?);
     try testing.expectEqual(VisualAction{ .move = .word_next }, visualKey(.{ .char = 'w' }).?);
     try testing.expectEqual(VisualAction{ .color = 2 }, visualKey(.{ .char = '3' }).?);

@@ -10,7 +10,7 @@ A keyboard-driven PDF reader written in Zig, on GTK4, libadwaita and Poppler.
 - Incremental search with smart case. Matches are highlighted and you move between them with n and N.
 - Outline (table of contents) sidebar that you can use from the keyboard.
 - Tabs, and vim-style split panes inside each tab. See [Tabs and panes](#tabs-and-panes).
-- Annotations: highlight, underline, strike out, sticky notes and freehand ink, in six colors, with undo and redo. See [Annotations](#annotations).
+- Annotations: highlight, underline, strike out, sticky notes, text boxes and freehand ink, in six colors, with undo and redo. See [Annotations](#annotations).
 - Night mode that recolors pages to light ink on dark paper and keeps images readable.
 - Remembers page, scroll offset, zoom and fit for each file. Remembers night mode globally.
 - Follows the system light/dark style and accent color. Supports drag-and-drop and opening files with a file dialog.
@@ -81,7 +81,8 @@ window is open adds a tab to that window. You can drag tabs between windows.
 
 ## Annotations
 
-Folio supports highlights, underlines, strike-outs, sticky notes and freehand ink.
+Folio supports highlights, underlines, strike-outs, sticky notes, text boxes
+(free text) and freehand ink.
 
 Folio saves annotations automatically to a sidecar file in
 ~/.local/state/folio/annotations/, so the PDF stays unchanged until you
@@ -104,6 +105,7 @@ appears next to the selection.
 | --- | --- |
 | v | Select text by word labels |
 | c | Add a sticky note at a labeled word (right-click also adds one) |
+| T | Add a text box at a labeled word |
 | D | Draw freehand; Esc or D again ends drawing |
 | 1 to 6 | Pick a color, or recolor the selected annotation |
 | e | Edit the note of the selected annotation |
@@ -114,6 +116,37 @@ appears next to the selection.
 | Ctrl-s | Save the annotations into the PDF |
 
 Click an annotation to select it. In the note editor, Ctrl-Enter saves and Esc cancels.
+
+### Text boxes
+
+Text boxes put your own text on the page. You type it directly on the page.
+
+1. Press T and type the label of a word. You can also double-click an empty spot on a page.
+2. Type the text. Enter starts a new line.
+3. Press Esc or Ctrl-Enter, or click elsewhere, to finish. A box left empty is removed.
+
+While you type:
+
+| Keys | Action |
+| --- | --- |
+| Ctrl-1 to Ctrl-6, Ctrl-0 | Text color from the palette, or black |
+| Ctrl-= / Ctrl-- | Larger / smaller text |
+| Ctrl-b | Cycle the box style: no box, filled, bordered |
+
+With a text box selected:
+
+| Keys | Action |
+| --- | --- |
+| e, double-click | Edit the text |
+| < / > | Smaller / larger text |
+| B | Cycle the box style |
+| 1 to 6, 0 | Text color |
+| H J K L, Shift-arrows | Move the box (also works for notes and ink) |
+
+You can also drag a box to move it. Drag its right edge to set a fixed width;
+the text then wraps inside the box. A new box grows with the text until you do.
+Text boxes are saved into the PDF as standard FreeText annotations, so other
+PDF viewers show them.
 
 ## Commands
 

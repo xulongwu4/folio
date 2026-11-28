@@ -8,6 +8,7 @@ const layout = @import("layout.zig");
 const document = @import("document.zig");
 const text = @import("text.zig");
 const annotations = @import("annotations.zig");
+const freetext = @import("freetext.zig");
 
 const Document = document.Document;
 const Match = document.Match;
@@ -33,7 +34,7 @@ const Cached = struct {
 };
 
 pub const Mode = enum { normal, hint, visual, draw };
-pub const HintPurpose = enum { visual, note };
+pub const HintPurpose = enum { visual, note, freetext };
 pub const HintResult = enum { pending, chosen, rejected };
 
 /// A point on a page, in page points with a top-left origin.
@@ -43,7 +44,7 @@ pub const PagePoint = struct { page: u32, x: f64, y: f64 };
 pub const Selection = struct { page: u32, anchor: u32, cursor: u32 };
 
 const Hint = struct { page: u32, char: u32 };
-const DragMode = enum { none, pan, select, annot, ink };
+const DragMode = enum { none, pan, select, annot, move, resize, ink };
 
 pub const Listener = struct {
     ctx: ?*anyopaque = null,
@@ -63,6 +64,10 @@ pub const Listener = struct {
     note_requested: ?*const fn (?*anyopaque, PagePoint) void = null,
     /// The view scrolled or zoomed.
     moved: ?*const fn (?*anyopaque) void = null,
+    /// The user asked for a new text box with its top-left at a page point.
+    text_requested: ?*const fn (?*anyopaque, PagePoint) void = null,
+    /// The user asked to edit the text of a text box.
+    text_edit: ?*const fn (?*anyopaque, u64) void = null,
 };
 
 pub const Viewer = struct {
@@ -142,6 +147,12 @@ pub const Viewer = struct {
     stroke_page: u32 = 0,
     /// Ink annotation that new strokes of this draw session extend.
     ink_id: ?u64 = null,
+    /// Annotation being dragged: offset in points, or new wrap width.
+    drag_dx: f64 = 0,
+    drag_dy: f64 = 0,
+    resize_w: f64 = 0,
+    /// Text box hidden because the inline editor shows it.
+    editing: ?u64 = null,
 
     /// The viewer frees itself when its drawing area is finalized.
     pub fn create(gpa: std.mem.Allocator) !*Viewer {
@@ -535,6 +546,28 @@ pub const Viewer = struct {
         self.modeChanged();
     }
 
+    /// Hide a text box while the inline editor covers it.
+    pub fn setEditing(self: *Viewer, id: ?u64) void {
+        self.editing = id;
+        c.gtk_widget_queue_draw(self.area);
+    }
+
+    /// The right edge of a text box under widget point (wx, wy).
+    fn resizeHandle(self: *const Viewer, pp: PagePoint, wx: f64) ?u64 {
+        const store = self.store orelse return null;
+        var i = store.items.items.len;
+        while (i > 0) {
+            i -= 1;
+            const a = store.items.items[i];
+            if (a.page != pp.page or a.kind != .freetext or a.rects.len == 0) continue;
+            const r = a.rects[0];
+            if (pp.y < r.y1 or pp.y > r.y2) continue;
+            const edge = self.toWidget(a.page, r.x2, r.y1)[0];
+            if (@abs(wx - edge) <= 5) return a.id;
+        }
+        return null;
+    }
+
     pub fn revealAnnot(self: *Viewer, id: u64) void {
         const a = (self.store orelse return).get(id) orelse return;
         self.revealRect(a.page, a.bounds());
@@ -561,7 +594,11 @@ pub const Viewer = struct {
         if (self.drag_mode != .none) return;
         if (self.mode == .draw) return self.setCursor("crosshair");
         const pp = self.pageAtPoint(x, y) orelse return self.setCursor(null);
-        if (self.annotAt(pp) != null) return self.setCursor("pointer");
+        if (self.resizeHandle(pp, x) != null) return self.setCursor("ew-resize");
+        if (self.annotAt(pp)) |id| {
+            const movable = if (self.store.?.get(id)) |a| a.kind.movable() else false;
+            return self.setCursor(if (movable) "move" else "pointer");
+        }
         if (self.pageText(pp.page)) |t| if (t.hit(pp.x, pp.y, 1.5) != null) return self.setCursor("text");
         self.setCursor(null);
     }
@@ -658,6 +695,11 @@ pub const Viewer = struct {
                 const w = t.wordAt(h.char);
                 self.sel = .{ .page = h.page, .anchor = @intCast(w[0]), .cursor = @intCast(w[1]) };
                 self.mode = .visual;
+            },
+            .freetext => {
+                self.mode = .normal;
+                const r = t.chars[h.char].rect;
+                if (self.listener.text_requested) |f| f(self.listener.ctx, .{ .page = h.page, .x = r.x1, .y = r.y1 });
             },
             .note => {
                 self.mode = .normal;
@@ -758,8 +800,18 @@ pub const Viewer = struct {
     fn drawAnnots(self: *Viewer, cr: *c.cairo_t, page: usize, left: f64, top: f64) void {
         const store = self.store orelse return;
         const s = self.scale;
-        for (store.items.items) |a| {
-            if (a.page != page) continue;
+        for (store.items.items) |item| {
+            if (item.page != page or self.editing == item.id) continue;
+            var a = item;
+            var buf: [1]text.Rect = undefined;
+            const dragged = self.drag_id == a.id;
+            if (dragged and self.drag_mode == .resize and a.rects.len > 0) {
+                a.width = self.resize_w;
+                freetext.fit(&a, &buf, a.rects[0].x1, a.rects[0].y1);
+            }
+            c.cairo_save(cr);
+            defer c.cairo_restore(cr);
+            if (dragged and self.drag_mode == .move) c.cairo_translate(cr, self.drag_dx * s, self.drag_dy * s);
             drawAnnot(cr, a, left, top, s, self.recolor);
             if (self.selected != a.id) continue;
             c.cairo_save(cr);
@@ -776,6 +828,15 @@ pub const Viewer = struct {
                     roundedRect(cr, left + b.x1 * s - pad, top + b.y1 * s - pad, (b.x2 - b.x1) * s + 2 * pad + extra, (b.y2 - b.y1) * s + 2 * pad + extra, 4);
                     const dash = [_]f64{ 5, 3 };
                     c.cairo_set_dash(cr, &dash, dash.len, 0);
+                },
+                .freetext => if (a.rects.len > 0) {
+                    const r = a.rects[0];
+                    const x2 = left + r.x2 * s;
+                    roundedRect(cr, left + r.x1 * s - 2, top + r.y1 * s - 2, (r.x2 - r.x1) * s + 4, (r.y2 - r.y1) * s + 4, 3);
+                    // Handle for changing the wrap width.
+                    const my = top + (r.y1 + r.y2) / 2 * s;
+                    c.cairo_new_sub_path(cr);
+                    roundedRect(cr, x2 - 1, my - 7, 5, 14, 2.5);
                 },
             }
             c.cairo_set_line_width(cr, 1.5);
@@ -1234,9 +1295,19 @@ pub const Viewer = struct {
             self.stroke.append(self.gpa, .{ .x = pp.x, .y = pp.y }) catch {};
             return;
         }
+        if (self.resizeHandle(pp, sx)) |id| {
+            const a = self.store.?.get(id).?;
+            self.drag_mode = .resize;
+            self.drag_id = id;
+            self.resize_w = a.rects[0].x2 - a.rects[0].x1;
+            self.drag_dx = self.resize_w;
+            return;
+        }
         if (self.annotAt(pp)) |id| {
             self.drag_mode = .annot;
             self.drag_id = id;
+            self.drag_dx = 0;
+            self.drag_dy = 0;
             return;
         }
         if (self.pageText(pp.page)) |t| if (t.hit(pp.x, pp.y, 1.5)) |ch| {
@@ -1252,7 +1323,18 @@ pub const Viewer = struct {
         switch (self.drag_mode) {
             .none => {},
             .annot => if (moved) {
-                self.drag_mode = .pan;
+                const movable = if (self.store) |st| if (st.get(self.drag_id)) |a| a.kind.movable() else false else false;
+                self.drag_mode = if (movable) .move else .pan;
+                if (movable) self.setCursor("move");
+            },
+            .move => {
+                self.drag_dx = ox / self.scale;
+                self.drag_dy = oy / self.scale;
+                c.gtk_widget_queue_draw(self.area);
+            },
+            .resize => {
+                self.resize_w = @max(freetext.min_width, self.drag_dx + ox / self.scale);
+                c.gtk_widget_queue_draw(self.area);
             },
             .pan => {
                 if (moved) self.setCursor("grabbing");
@@ -1306,6 +1388,14 @@ pub const Viewer = struct {
                 self.selectAnnot(self.drag_id);
                 if (self.listener.annot_clicked) |f| f(self.listener.ctx, self.drag_id, wx, wy);
             },
+            .move => {
+                self.commitDrag(false);
+                self.selectAnnot(self.drag_id);
+            },
+            .resize => {
+                self.commitDrag(true);
+                self.selectAnnot(self.drag_id);
+            },
             .ink => {
                 self.finishStroke();
                 c.gtk_widget_queue_draw(self.area);
@@ -1313,7 +1403,33 @@ pub const Viewer = struct {
         }
     }
 
-    /// Double-click selects a word, triple-click a line; right-click adds a note.
+    /// Store a finished move or resize of drag_id.
+    fn commitDrag(self: *Viewer, resize: bool) void {
+        defer self.drag_id = 0;
+        const store = self.store orelse return;
+        const a = store.get(self.drag_id) orelse return;
+        if (resize) {
+            var updated = a.*;
+            var buf: [1]text.Rect = undefined;
+            updated.width = self.resize_w;
+            freetext.fit(&updated, &buf, a.rects[0].x1, a.rects[0].y1);
+            store.update(a.id, updated) catch return;
+        } else {
+            const size = self.lay.?.sizes[a.page];
+            const b = a.bounds();
+            // Keep the annotation on its page.
+            const dx = std.math.clamp(self.drag_dx, -b.x1, size.w - b.x2);
+            const dy = std.math.clamp(self.drag_dy, -b.y1, size.h - b.y2);
+            if (dx == 0 and dy == 0) return;
+            const moved = a.offset(self.gpa, dx, dy) catch return;
+            defer moved.free(self.gpa);
+            store.update(a.id, moved) catch return;
+        }
+        self.notifyAnnots();
+    }
+
+    /// Double-click selects a word, triple-click a line, or edits or adds a
+    /// text box; right-click adds a note.
     fn onClick(gesture: ?*c.GtkGestureClick, n: c_int, x: f64, y: f64, data: ?*anyopaque) callconv(.c) void {
         const self: *Viewer = @ptrCast(@alignCast(data));
         const button = c.gtk_gesture_single_get_current_button(@ptrCast(@alignCast(gesture)));
@@ -1328,8 +1444,22 @@ pub const Viewer = struct {
             return;
         }
         if (button != 1 or n < 2) return;
+        if (n == 2) if (self.annotAt(pp)) |id| {
+            const a = self.store.?.get(id).?;
+            if (a.kind == .freetext) {
+                self.multi_click = true;
+                if (self.listener.text_edit) |f| f(self.listener.ctx, id);
+                return;
+            }
+        };
         const t = self.pageText(pp.page) orelse return;
-        const ch = t.hit(pp.x, pp.y, 1.5) orelse return;
+        const ch = t.hit(pp.x, pp.y, 1.5) orelse {
+            if (n != 2 or self.annotAt(pp) != null) return;
+            self.multi_click = true;
+            if (self.mode == .visual) self.cancelMode();
+            if (self.listener.text_requested) |f| f(self.listener.ctx, pp);
+            return;
+        };
         const r = if (n == 2) t.wordAt(ch) else t.lineAt(ch);
         self.sel = .{ .page = pp.page, .anchor = @intCast(r[0]), .cursor = @intCast(r[1]) };
         self.mode = .visual;
@@ -1387,8 +1517,9 @@ fn drawAnnot(cr: *c.cairo_t, a: annotations.Annot, left: f64, top: f64, s: f64, 
             drawNoteIcon(cr, left + r.x1 * s, top + r.y1 * s, @max(12, annotations.note_size * s), a.color);
         },
         .ink => for (a.strokes) |st| drawStroke(cr, st, left, top, s, a.color),
+        .freetext => freetext.draw(cr, a, left, top, s, night),
     }
-    if (a.contents.len > 0 and a.kind != .note) {
+    if (a.contents.len > 0 and a.kind != .note and a.kind != .freetext) {
         const b = a.bounds();
         c.cairo_arc(cr, left + b.x2 * s + 2, top + b.y1 * s - 1, 4, 0, 2 * std.math.pi);
         setRgb(cr, a.color, 1);

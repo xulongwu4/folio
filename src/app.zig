@@ -11,6 +11,7 @@ const document = @import("document.zig");
 const viewer_mod = @import("viewer.zig");
 const Viewer = viewer_mod.Viewer;
 const annotations = @import("annotations.zig");
+const freetext = @import("freetext.zig");
 const Book = @import("book.zig").Book;
 const Session = @import("session.zig").Session;
 
@@ -82,6 +83,14 @@ const BarMode = enum { command, search };
 /// What the note editor is editing.
 const NoteTarget = union(enum) { none, annot: u64, new: viewer_mod.PagePoint };
 
+/// What the inline text box editor is editing.
+const FtTarget = NoteTarget;
+
+/// Style of the last text box, used for the next new one.
+var ft_last: struct { color: u32 = annotations.text_black, size: f64 = 12, box: annotations.Box = .none } = .{};
+/// Numbers for the per-pane CSS class of the text box editor.
+var ft_counter: u32 = 0;
+
 /// Refresh every view of a book after its annotations changed.
 fn bookEdited(book: *Book) void {
     book.scheduleSave();
@@ -136,6 +145,24 @@ const Pane = struct {
     note_view: *c.GtkTextView,
     note_title: *c.GtkLabel,
     note_target: NoteTarget = .none,
+    /// Inline editor for text boxes, an overlay child of ft_overlay.
+    ft_view: *c.GtkTextView,
+    ft_overlay: *c.GtkOverlay,
+    ft_css: *c.GtkCssProvider,
+    ft_ctls: [2]*c.GtkEventController,
+    ft_id: u32,
+    ft_btns: [3]*c.GtkWidget,
+    ft_target: FtTarget = .none,
+    ft_page: u32 = 0,
+    ft_x: f64 = 0,
+    ft_y: f64 = 0,
+    ft_color: u32 = annotations.text_black,
+    ft_size: f64 = 12,
+    ft_box: annotations.Box = .none,
+    ft_width: f64 = 0,
+    /// Zoom and night mode the editor style was made for.
+    ft_scale: f64 = 0,
+    ft_night: bool = false,
     mode_pill: bool = false,
     mode_buf: [192]u8 = undefined,
 
@@ -168,6 +195,11 @@ const Pane = struct {
         c.gtk_box_append(@ptrCast(@alignCast(annot_box)), c.gtk_separator_new(c.GTK_ORIENTATION_VERTICAL));
         actionButton(annot_box, "document-edit-symbolic", null, "Edit Note (e)", 1, &onAnnotAction, self);
         actionButton(annot_box, "user-trash-symbolic", null, "Delete (d)", 2, &onAnnotAction, self);
+        var ft_btns: [3]*c.GtkWidget = undefined;
+        for ([_][*:0]const u8{ "A\u{2212}", "A+", "Box" }, [_][*:0]const u8{ "Smaller Text (<)", "Larger Text (>)", "Frame: None, Fill or Border (B)" }, 0..) |label, tip, i| {
+            actionButton(annot_box, null, label, tip, 3 + i, &onAnnotAction, self);
+            ft_btns[i] = c.gtk_widget_get_last_child(annot_box).?;
+        }
         const annot_pop = makePopover(viewer.area, annot_box, false);
 
         const note_title: *c.GtkLabel = @ptrCast(c.gtk_label_new("Note"));
@@ -210,6 +242,24 @@ const Pane = struct {
         c.gtk_event_controller_set_propagation_phase(note_keys, c.GTK_PHASE_CAPTURE);
         gtk.connect(note_keys, "key-pressed", &onNoteKey, self);
         c.gtk_widget_add_controller(@ptrCast(@alignCast(note_view)), note_keys);
+
+        // Inline text box editor, placed over the page by onChildPosition.
+        ft_counter += 1;
+        const ft_view: *c.GtkTextView = @ptrCast(c.gtk_text_view_new());
+        c.gtk_text_view_set_accepts_tab(ft_view, 0);
+        gtk.addClass(ft_view, "freetext-editor");
+        var cls_buf: [24]u8 = undefined;
+        gtk.addClass(ft_view, gtk.printZ(&cls_buf, "ft-{d}", .{ft_counter}));
+        c.gtk_widget_set_visible(@ptrCast(@alignCast(ft_view)), 0);
+        c.gtk_overlay_add_overlay(@ptrCast(@alignCast(overlay)), @ptrCast(@alignCast(ft_view)));
+        c.gtk_widget_set_overflow(overlay, c.GTK_OVERFLOW_HIDDEN);
+        const ft_css = c.gtk_css_provider_new();
+        c.gtk_style_context_add_provider_for_display(c.gdk_display_get_default(), @ptrCast(@alignCast(ft_css)), c.GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+        const ft_keys = c.gtk_event_controller_key_new();
+        c.gtk_event_controller_set_propagation_phase(ft_keys, c.GTK_PHASE_CAPTURE);
+        c.gtk_widget_add_controller(@ptrCast(@alignCast(ft_view)), ft_keys);
+        const ft_focus = c.gtk_event_controller_focus_new();
+        c.gtk_widget_add_controller(@ptrCast(@alignCast(ft_view)), ft_focus);
         const pill_label: *c.GtkLabel = @ptrCast(c.gtk_label_new(""));
         gtk.addClass(pill_label, "page-pill");
         const pill: *c.GtkRevealer = @ptrCast(c.gtk_revealer_new());
@@ -289,7 +339,17 @@ const Pane = struct {
             .note_pop = note_pop,
             .note_view = note_view,
             .note_title = note_title,
+            .ft_view = ft_view,
+            .ft_overlay = @ptrCast(@alignCast(overlay)),
+            .ft_css = ft_css.?,
+            .ft_ctls = .{ ft_keys.?, ft_focus.? },
+            .ft_id = ft_counter,
+            .ft_btns = ft_btns,
         };
+        gtk.connect(overlay, "get-child-position", &onChildPosition, self);
+        gtk.connect(c.gtk_text_view_get_buffer(ft_view), "changed", &onFtChanged, self);
+        gtk.connect(ft_keys, "key-pressed", &onFtKey, self);
+        gtk.connect(ft_focus, "leave", &onFtLeave, self);
         gtk.connect(focus_ctl, "enter", &onFocusEnter, self);
         gtk.connect(click, "pressed", &onPressed, self);
         gtk.connect(drop, "drop", &onDrop, self);
@@ -303,6 +363,8 @@ const Pane = struct {
             .annot_clicked = &onAnnotClicked,
             .note_requested = &onNoteRequested,
             .moved = &onViewerMoved,
+            .text_requested = &onTextRequested,
+            .text_edit = &onTextEdit,
         };
         self.syncStyle();
         viewer.setRecolor(session.recolor());
@@ -317,7 +379,13 @@ const Pane = struct {
         for (self.controllers) |ctl| _ = c.g_signal_handlers_disconnect_matched(ctl, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
         if (self.pill_timeout != 0) _ = c.g_source_remove(self.pill_timeout);
         if (self.save_timeout != 0) _ = c.g_source_remove(self.save_timeout);
+        for (self.ft_ctls) |ctl| _ = c.g_signal_handlers_disconnect_matched(ctl, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
+        _ = c.g_signal_handlers_disconnect_matched(c.gtk_text_view_get_buffer(self.ft_view), c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
+        _ = c.g_signal_handlers_disconnect_matched(self.ft_overlay, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
         self.detach();
+        self.ft_target = .none;
+        c.gtk_style_context_remove_provider_for_display(c.gdk_display_get_default(), @ptrCast(@alignCast(self.ft_css)));
+        c.g_object_unref(self.ft_css);
         self.viewer.listener = .{};
         for ([_]*c.GtkPopover{ self.sel_pop, self.annot_pop, self.note_pop }) |pop| {
             const w: *c.GtkWidget = @ptrCast(@alignCast(pop));
@@ -426,6 +494,7 @@ const Pane = struct {
     }
 
     fn detachViewer(self: *Pane) void {
+        self.ftCommit(true, false);
         self.note_target = .none;
         c.gtk_popover_popdown(self.note_pop);
         c.gtk_popover_popdown(self.sel_pop);
@@ -614,14 +683,291 @@ const Pane = struct {
                     self.recolorAnnot(id, key.char - '1');
                     return true;
                 }
+                const a = self.store().get(id) orelse return false;
+                const step: f64 = 2;
+                if (!key.ctrl and key.special == .none) switch (key.char) {
+                    'H' => return self.nudge(id, -step, 0),
+                    'J' => return self.nudge(id, 0, step),
+                    'K' => return self.nudge(id, 0, -step),
+                    'L' => return self.nudge(id, step, 0),
+                    '<' => return a.kind == .freetext and self.ftStyle(id, .smaller),
+                    '>' => return a.kind == .freetext and self.ftStyle(id, .larger),
+                    'B' => return a.kind == .freetext and self.ftStyle(id, .box),
+                    '0' => return a.kind == .freetext and self.ftStyle(id, .black),
+                    else => {},
+                };
+                if (key.shift and !key.ctrl) switch (key.special) {
+                    .left => return self.nudge(id, -step, 0),
+                    .down => return self.nudge(id, 0, step),
+                    .up => return self.nudge(id, 0, -step),
+                    .right => return self.nudge(id, step, 0),
+                    else => {},
+                };
                 return false;
             },
         }
     }
 
+    /// Move a note, drawing or text box by (dx, dy) points.
+    fn nudge(self: *Pane, id: u64, dx: f64, dy: f64) bool {
+        const a = self.store().get(id) orelse return false;
+        if (!a.kind.movable()) return false;
+        const moved = a.offset(gpa, dx, dy) catch return true;
+        defer moved.free(gpa);
+        self.store().update(id, moved) catch return true;
+        self.annotsEdited();
+        self.viewer.revealAnnot(id);
+        return true;
+    }
+
+    const FtOp = enum { smaller, larger, box, black };
+
+    /// Change the style of a text box that is not being edited.
+    fn ftStyle(self: *Pane, id: u64, op: FtOp) bool {
+        const a = self.store().get(id) orelse return false;
+        if (a.kind != .freetext or a.rects.len == 0) return false;
+        var u = a.*;
+        switch (op) {
+            .smaller => u.font_size = freetext.stepSize(a.font_size, false),
+            .larger => u.font_size = freetext.stepSize(a.font_size, true),
+            .box => u.box = a.box.next(),
+            .black => u.color = annotations.text_black,
+        }
+        var rect: [1]annotations.Rect = undefined;
+        freetext.fit(&u, &rect, a.rects[0].x1, a.rects[0].y1);
+        self.store().update(id, u) catch return true;
+        ft_last = .{ .color = u.color, .size = u.font_size, .box = u.box };
+        self.annotsEdited();
+        onModeChanged(self);
+        return true;
+    }
+
+    // ----- inline text box editor -----
+
+    fn ftText(self: *Pane) [*c]u8 {
+        const buf = c.gtk_text_view_get_buffer(self.ft_view);
+        var start: c.GtkTextIter = undefined;
+        var end: c.GtkTextIter = undefined;
+        c.gtk_text_buffer_get_bounds(buf, &start, &end);
+        return c.gtk_text_buffer_get_text(buf, &start, &end, 0);
+    }
+
+    /// Place a new text box near the top of the view.
+    fn ftAtView(self: *Pane) void {
+        const v = self.viewer;
+        const w: f64 = @floatFromInt(c.gtk_widget_get_width(v.area));
+        const h: f64 = @floatFromInt(c.gtk_widget_get_height(v.area));
+        const pp = v.pageAtPoint(w * 0.3, h * 0.3) orelse return self.toast("No page here", .{});
+        self.ftOpen(.{ .new = pp });
+    }
+
+    fn ftOpen(self: *Pane, target: FtTarget) void {
+        if (self.book == null) return;
+        if (self.ft_target != .none) self.ftCommit(false, false);
+        const v = self.viewer;
+        var body: []const u8 = "";
+        switch (target) {
+            .none => return,
+            .annot => |id| {
+                const a = self.store().get(id) orelse return;
+                if (a.kind != .freetext or a.rects.len == 0) return;
+                self.ft_page = a.page;
+                self.ft_x = a.rects[0].x1;
+                self.ft_y = a.rects[0].y1;
+                self.ft_color = a.color;
+                self.ft_size = a.font_size;
+                self.ft_box = a.box;
+                self.ft_width = a.width;
+                body = a.contents;
+                v.selectAnnot(id);
+                v.revealAnnot(id);
+            },
+            .new => |pp| {
+                self.ft_page = pp.page;
+                self.ft_x = pp.x;
+                self.ft_y = pp.y;
+                self.ft_color = ft_last.color;
+                self.ft_size = ft_last.size;
+                self.ft_box = ft_last.box;
+                self.ft_width = 0;
+                v.selectAnnot(null);
+            },
+        }
+        if (v.mode != .normal) v.cancelMode();
+        self.note_target = .none;
+        c.gtk_popover_popdown(self.note_pop);
+        c.gtk_popover_popdown(self.sel_pop);
+        c.gtk_popover_popdown(self.annot_pop);
+        self.ft_target = target;
+        v.setEditing(switch (target) {
+            .annot => |id| id,
+            else => null,
+        });
+        c.gtk_text_buffer_set_text(c.gtk_text_view_get_buffer(self.ft_view), body.ptr, @intCast(body.len));
+        self.ftRestyle();
+        c.gtk_widget_set_visible(@ptrCast(@alignCast(self.ft_view)), 1);
+        c.gtk_widget_queue_allocate(@ptrCast(@alignCast(self.ft_overlay)));
+        _ = c.gtk_widget_grab_focus(@ptrCast(@alignCast(self.ft_view)));
+        onModeChanged(self);
+    }
+
+    /// Store the text box being edited. quiet skips the window updates,
+    /// for when the pane is going away.
+    fn ftCommit(self: *Pane, quiet: bool, refocus: bool) void {
+        const target = self.ft_target;
+        if (target == .none) return;
+        self.ft_target = .none;
+        c.gtk_widget_set_visible(@ptrCast(@alignCast(self.ft_view)), 0);
+        self.viewer.setEditing(null);
+        const book = self.book orelse return;
+        const raw = self.ftText();
+        defer c.g_free(raw);
+        const body = std.mem.trim(u8, gtk.cstr(raw), " \t\r\n");
+        const st = &book.store;
+        var a: annotations.Annot = switch (target) {
+            .annot => |id| (st.get(id) orelse return).*,
+            else => .{ .kind = .freetext, .page = self.ft_page, .color = 0 },
+        };
+        a.contents = body;
+        a.color = self.ft_color;
+        a.font_size = self.ft_size;
+        a.box = self.ft_box;
+        a.width = self.ft_width;
+        var rect: [1]annotations.Rect = undefined;
+        freetext.fit(&a, &rect, self.ft_x, self.ft_y);
+        var changed = false;
+        switch (target) {
+            .none => {},
+            .new => if (body.len > 0) {
+                const id = st.add(a) catch return;
+                if (!quiet) self.viewer.selectAnnot(id);
+                changed = true;
+            },
+            .annot => |id| {
+                const old = st.get(id).?;
+                if (body.len == 0) {
+                    st.remove(id) catch return;
+                    changed = true;
+                } else if (!std.mem.eql(u8, old.contents, a.contents) or old.color != a.color or
+                    old.font_size != a.font_size or old.box != a.box or old.width != a.width or
+                    old.rects.len != 1 or !std.meta.eql(old.rects[0], rect[0]))
+                {
+                    st.update(id, a) catch return;
+                    changed = true;
+                }
+            },
+        }
+        if (body.len > 0) ft_last = .{ .color = a.color, .size = a.font_size, .box = a.box };
+        if (changed) {
+            if (quiet) {
+                book.scheduleSave();
+                for (panes.items) |p| if (p.book == book and p != self) p.viewer.annotsChanged();
+            } else self.annotsEdited();
+        }
+        if (quiet) return;
+        onModeChanged(self);
+        if (refocus) _ = c.gtk_widget_grab_focus(self.viewer.area);
+    }
+
+    /// Make the editor look like the box it edits at the current zoom.
+    fn ftRestyle(self: *Pane) void {
+        const v = self.viewer;
+        const s = v.scale;
+        self.ft_scale = s;
+        self.ft_night = v.recolor;
+        const night = v.recolor;
+        const color = if (night) document.recolorPixel(0xff000000 | self.ft_color) & 0xffffff else self.ft_color;
+        const tint0 = annotations.tintOf(self.ft_color);
+        const tint = if (night) document.recolorPixel(0xff000000 | tint0) & 0xffffff else tint0;
+        var bg_buf: [16]u8 = undefined;
+        const bg: []const u8 = if (self.ft_box == .fill) gtk.printZ(&bg_buf, "#{x:0>6}", .{tint}) else "transparent";
+        var bd_buf: [48]u8 = undefined;
+        const border: []const u8 = if (self.ft_box == .border) gtk.printZ(&bd_buf, "inset 0 0 0 {d:.2}px #{x:0>6}", .{ @max(1, s), color }) else "none";
+        var buf: [1024]u8 = undefined;
+        const css_text = gtk.printZ(&buf,
+            \\.ft-{d}, .ft-{d} > text {{ background: {s}; color: #{x:0>6}; caret-color: #{x:0>6}; font-family: "{s}"; font-size: {d:.3}px; padding: 0; }}
+            \\.ft-{d} {{ box-shadow: {s}; outline: 1px dashed var(--accent-color, #3584e4); outline-offset: 2px; }}
+            \\.ft-{d} > text > selection {{ background: alpha(var(--accent-bg-color, #3584e4), 0.3); color: #{x:0>6}; }}
+        , .{ self.ft_id, self.ft_id, bg, color, color, freetext.font_family, self.ft_size * s, self.ft_id, border, self.ft_id, color });
+        c.gtk_css_provider_load_from_string(self.ft_css, css_text.ptr);
+        const m: c_int = @intFromFloat(@round(freetext.pad * s));
+        c.gtk_text_view_set_left_margin(self.ft_view, m);
+        c.gtk_text_view_set_right_margin(self.ft_view, m);
+        c.gtk_text_view_set_top_margin(self.ft_view, m);
+        c.gtk_text_view_set_bottom_margin(self.ft_view, m);
+        c.gtk_text_view_set_wrap_mode(self.ft_view, if (self.ft_width > 0) c.GTK_WRAP_WORD_CHAR else c.GTK_WRAP_NONE);
+        c.gtk_widget_queue_allocate(@ptrCast(@alignCast(self.ft_overlay)));
+    }
+
+    fn onChildPosition(_: ?*anyopaque, widget: ?*c.GtkWidget, alloc: ?*c.GdkRectangle, data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = from(data);
+        if (widget != @as(?*c.GtkWidget, @ptrCast(@alignCast(self.ft_view))) or self.ft_target == .none) return 0;
+        const v = self.viewer;
+        const s = v.scale;
+        const raw = self.ftText();
+        defer c.g_free(raw);
+        const sz = freetext.measure(gtk.cstr(raw), self.ft_size, self.ft_width);
+        const pt = v.toWidget(self.ft_page, self.ft_x, self.ft_y);
+        var min: c_int = 0;
+        var nat: c_int = 0;
+        c.gtk_widget_measure(widget, c.GTK_ORIENTATION_HORIZONTAL, -1, &min, &nat, null, null);
+        const want_w: c_int = @intFromFloat(@min(100_000, @ceil(sz[0] * s)));
+        const w = @max(want_w, if (self.ft_width > 0) min else nat);
+        c.gtk_widget_measure(widget, c.GTK_ORIENTATION_VERTICAL, w, &min, &nat, null, null);
+        const want_h: c_int = @intFromFloat(@min(100_000, @ceil(sz[1] * s)));
+        const lim: f64 = 100_000;
+        alloc.?.* = .{
+            .x = @intFromFloat(std.math.clamp(@round(pt[0]), -lim, lim)),
+            .y = @intFromFloat(std.math.clamp(@round(pt[1]), -lim, lim)),
+            .width = w,
+            .height = @max(want_h, min),
+        };
+        return 1;
+    }
+
+    fn onFtChanged(_: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
+        const self = from(data);
+        c.gtk_widget_queue_allocate(@ptrCast(@alignCast(self.ft_overlay)));
+    }
+
+    fn onFtKey(_: ?*anyopaque, keyval: c_uint, _: c_uint, mods: c.GdkModifierType, data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self = from(data);
+        const ctrl = mods & c.GDK_CONTROL_MASK != 0;
+        if (keyval == c.GDK_KEY_Escape or (ctrl and (keyval == c.GDK_KEY_Return or keyval == c.GDK_KEY_KP_Enter))) {
+            self.ftCommit(false, true);
+            return 1;
+        }
+        if (!ctrl) return 0;
+        switch (keyval) {
+            c.GDK_KEY_1...c.GDK_KEY_6 => self.ft_color = annotations.palette[keyval - c.GDK_KEY_1].dark,
+            c.GDK_KEY_0 => self.ft_color = annotations.text_black,
+            c.GDK_KEY_equal, c.GDK_KEY_plus, c.GDK_KEY_KP_Add => self.ft_size = freetext.stepSize(self.ft_size, true),
+            c.GDK_KEY_minus, c.GDK_KEY_KP_Subtract => self.ft_size = freetext.stepSize(self.ft_size, false),
+            c.GDK_KEY_b => self.ft_box = self.ft_box.next(),
+            else => return 0,
+        }
+        self.ftRestyle();
+        onModeChanged(self);
+        return 1;
+    }
+
+    fn onFtLeave(_: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
+        const self = from(data);
+        if (self.ft_target != .none) self.ftCommit(false, false);
+    }
+
+    fn onTextRequested(ctx: ?*anyopaque, pp: viewer_mod.PagePoint) void {
+        from(ctx).ftOpen(.{ .new = pp });
+    }
+
+    fn onTextEdit(ctx: ?*anyopaque, id: u64) void {
+        from(ctx).ftOpen(.{ .annot = id });
+    }
+
     fn modeText(self: *Pane) ?[:0]const u8 {
         const v = self.viewer;
         const color = annotations.palette[v.color_idx].name;
+        if (self.ft_target != .none) return gtk.printZ(&self.mode_buf, "TEXT  \u{00b7}  {s}  {d}pt  {s}  \u{00b7}  Ctrl+1\u{2013}6 color  Ctrl+0 black  Ctrl+= Ctrl+- size  Ctrl+B frame  \u{00b7}  Esc done", .{ colorName(self.ft_color), self.ft_size, self.ft_box.label() });
         return switch (v.mode) {
             .hint => "Type the label of a word  \u{00b7}  Esc cancels",
             .visual => gtk.printZ(&self.mode_buf, "VISUAL  \u{00b7}  {s}  \u{00b7}  a highlight  u underline  x strike  n note  y copy  \u{00b7}  1\u{2013}6 color", .{color}),
@@ -629,6 +975,8 @@ const Pane = struct {
             .normal => blk: {
                 const id = v.selectedAnnot() orelse break :blk null;
                 const a = self.store().get(id) orelse break :blk null;
+                if (a.kind == .freetext) break :blk gtk.printZ(&self.mode_buf, "Text  \u{00b7}  {s}  {d}pt  {s}  \u{00b7}  e edit  1\u{2013}6 0 color  < > size  B frame  HJKL move  d delete  \u{00b7}  Esc", .{ colorName(a.color), a.font_size, a.box.label() });
+                if (a.kind.movable()) break :blk gtk.printZ(&self.mode_buf, "{s}  \u{00b7}  1\u{2013}6 color  e note  HJKL move  d delete  \u{00b7}  Esc", .{a.kind.label()});
                 break :blk gtk.printZ(&self.mode_buf, "{s}  \u{00b7}  1\u{2013}6 color  e note  d delete  \u{00b7}  Esc", .{a.kind.label()});
             },
         };
@@ -637,6 +985,10 @@ const Pane = struct {
     /// Keep the popovers next to what they belong to.
     fn syncPopovers(self: *Pane) void {
         const v = self.viewer;
+        if (self.ft_target != .none) {
+            if (v.scale != self.ft_scale or v.recolor != self.ft_night) self.ftRestyle();
+            c.gtk_widget_queue_allocate(@ptrCast(@alignCast(self.ft_overlay)));
+        }
         if (v.mode != .visual) {
             c.gtk_popover_popdown(self.sel_pop);
         } else if (isVisible(self.sel_pop)) {
@@ -657,6 +1009,10 @@ const Pane = struct {
     }
 
     fn openNote(self: *Pane, target: NoteTarget) void {
+        switch (target) {
+            .annot => |id| if (self.store().get(id)) |a| if (a.kind == .freetext) return self.ftOpen(target),
+            else => {},
+        }
         var body: []const u8 = "";
         var title: [*:0]const u8 = "New Note";
         switch (target) {
@@ -769,6 +1125,8 @@ const Pane = struct {
 
     fn onAnnotClicked(ctx: ?*anyopaque, id: u64, wx: f64, wy: f64) void {
         const self = from(ctx);
+        const is_text = if (self.store().get(id)) |a| a.kind == .freetext else false;
+        for (self.ft_btns) |b| c.gtk_widget_set_visible(b, @intFromBool(is_text));
         pointTo(self.annot_pop, self.viewer.annotWidgetRect(id) orelse .{ wx, wy, 1, 1 });
         c.gtk_popover_popup(self.annot_pop);
         _ = c.gtk_widget_grab_focus(self.viewer.area);
@@ -798,6 +1156,9 @@ const Pane = struct {
         switch (actionId(btn)) {
             1 => return self.openNote(.{ .annot = id }),
             2 => self.deleteAnnot(id),
+            3 => _ = self.ftStyle(id, .smaller),
+            4 => _ = self.ftStyle(id, .larger),
+            5 => _ = self.ftStyle(id, .box),
             else => {},
         }
         _ = c.gtk_widget_grab_focus(self.viewer.area);
@@ -1509,13 +1870,14 @@ const Reader = struct {
             const col = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 2);
             c.gtk_widget_set_hexpand(col, 1);
             c.gtk_box_append(@ptrCast(@alignCast(col)), head);
-            const main_text = if (a.kind == .note) a.contents else a.text;
+            const own_text = a.kind == .note or a.kind == .freetext;
+            const main_text = if (own_text) a.contents else a.text;
             if (main_text.len > 0) {
                 const l = textLabel(main_text);
                 gtk.addClass(l, "annot-text");
                 c.gtk_box_append(@ptrCast(@alignCast(col)), l);
             }
-            if (a.kind != .note and a.contents.len > 0) {
+            if (!own_text and a.contents.len > 0) {
                 const l = textLabel(a.contents);
                 gtk.addClass(l, "annot-note");
                 c.gtk_box_append(@ptrCast(@alignCast(col)), l);
@@ -1757,7 +2119,7 @@ const Reader = struct {
             return 1;
         }
         const p = self.active orelse return 0;
-        if (isVisible(p.note_pop)) return 0;
+        if (isVisible(p.note_pop) or p.ft_target != .none) return 0;
         // Let dialogs and menus handle their own keys.
         if (c.gtk_window_get_focus(self.window)) |focus| {
             if (c.gtk_widget_get_root(focus) != @as(?*c.GtkRoot, @ptrCast(@alignCast(self.window)))) return 0;
@@ -1852,6 +2214,7 @@ const Reader = struct {
             .quit => c.gtk_window_close(self.window),
             .visual => if (!v.startHints(.visual)) self.toast("No text on screen", .{}),
             .add_note => if (!v.startHints(.note)) self.toast("No text on screen", .{}),
+            .add_text => if (!v.startHints(.freetext)) p.ftAtView(),
             .draw => v.setDrawMode(v.mode != .draw),
             .toggle_annotations => self.toggleSidebar("annotations"),
             .delete_annot => p.deleteAnnot(v.selectedAnnot()),
@@ -2095,6 +2458,12 @@ fn bounds(w: *c.GtkWidget, ancestor: *c.GtkWidget) ?[4]f32 {
     return .{ x, y, x + c.graphene_rect_get_width(&r), y + c.graphene_rect_get_height(&r) };
 }
 
+/// Palette name of a text color, or "black".
+fn colorName(color: u32) []const u8 {
+    for (annotations.palette) |col| if (col.dark == color or col.strong == color or col.light == color) return col.name;
+    return if (color == annotations.text_black) "black" else "custom";
+}
+
 fn makePopover(parent: *c.GtkWidget, child: anytype, autohide: bool) *c.GtkPopover {
     const p: *c.GtkPopover = @ptrCast(@alignCast(c.gtk_popover_new()));
     c.gtk_popover_set_child(p, @ptrCast(@alignCast(child)));
@@ -2255,6 +2624,10 @@ const help_sections = [_]HelpSection{
         .{ "Highlight with a note", "n" },
         .{ "Copy the selection", "y" },
         .{ "Add a sticky note", "c" },
+        .{ "Add a text box (or double-click the page)", "<shift>t" },
+        .{ "Text box: color, size and frame while typing", "<ctrl>1 <ctrl>0 <ctrl>equal <ctrl>minus <ctrl>b" },
+        .{ "Selected text box: size and frame", "less greater <shift>b" },
+        .{ "Move the selected note, drawing or text box", "<shift>h <shift>j <shift>k <shift>l" },
         .{ "Draw freehand", "<shift>d" },
         .{ "Pick a color", "1 2 3 4 5 6" },
         .{ "Edit the note of the selected annotation", "e" },

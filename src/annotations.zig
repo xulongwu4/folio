@@ -11,6 +11,7 @@ pub const Kind = enum {
     strikeout,
     note,
     ink,
+    freetext,
 
     pub fn label(k: Kind) []const u8 {
         return switch (k) {
@@ -19,24 +20,73 @@ pub const Kind = enum {
             .strikeout => "Strikeout",
             .note => "Note",
             .ink => "Drawing",
+            .freetext => "Text",
+        };
+    }
+
+    /// Kinds that are placed freely on the page rather than on text.
+    pub fn movable(k: Kind) bool {
+        return k == .note or k == .ink or k == .freetext;
+    }
+};
+
+/// Frame of a text box.
+pub const Box = enum {
+    none,
+    fill,
+    border,
+
+    pub fn next(b: Box) Box {
+        return switch (b) {
+            .none => .fill,
+            .fill => .border,
+            .border => .none,
+        };
+    }
+
+    pub fn label(b: Box) []const u8 {
+        return switch (b) {
+            .none => "no box",
+            .fill => "filled box",
+            .border => "bordered box",
         };
     }
 };
 
-pub const Color = struct { name: []const u8, light: u32, strong: u32 };
+/// light tints highlights and box fills, strong draws marks, dark draws text.
+pub const Color = struct { name: []const u8, light: u32, strong: u32, dark: u32 };
 
 pub const palette = [_]Color{
-    .{ .name = "yellow", .light = 0xffe066, .strong = 0xf5c211 },
-    .{ .name = "green", .light = 0xb2f2bb, .strong = 0x2ec27e },
-    .{ .name = "blue", .light = 0xa5d8ff, .strong = 0x3584e4 },
-    .{ .name = "pink", .light = 0xfcc2d7, .strong = 0xd6336c },
-    .{ .name = "orange", .light = 0xffc078, .strong = 0xe66100 },
-    .{ .name = "purple", .light = 0xd0bfff, .strong = 0x9141ac },
+    .{ .name = "yellow", .light = 0xffe066, .strong = 0xf5c211, .dark = 0x946c00 },
+    .{ .name = "green", .light = 0xb2f2bb, .strong = 0x2ec27e, .dark = 0x1d7a46 },
+    .{ .name = "blue", .light = 0xa5d8ff, .strong = 0x3584e4, .dark = 0x1a5fb4 },
+    .{ .name = "pink", .light = 0xfcc2d7, .strong = 0xd6336c, .dark = 0xa61e4d },
+    .{ .name = "orange", .light = 0xffc078, .strong = 0xe66100, .dark = 0xb34700 },
+    .{ .name = "purple", .light = 0xd0bfff, .strong = 0x9141ac, .dark = 0x613583 },
 };
+
+/// Default color of text boxes.
+pub const text_black: u32 = 0x1e1e1e;
 
 pub fn colorFor(kind: Kind, idx: usize) u32 {
     const c = palette[idx % palette.len];
-    return if (kind == .highlight) c.light else c.strong;
+    return switch (kind) {
+        .highlight => c.light,
+        .freetext => c.dark,
+        else => c.strong,
+    };
+}
+
+/// The light tint that goes with a palette color, for box fills.
+pub fn tintOf(color: u32) u32 {
+    for (palette) |c| if (c.light == color or c.strong == color or c.dark == color) return c.light;
+    // Mix 15% of the color into white.
+    var out: u32 = 0;
+    inline for (.{ 16, 8, 0 }) |sh| {
+        const v: u32 = (color >> sh) & 0xff;
+        out |= ((255 * 85 + v * 15) / 100) << sh;
+    }
+    return out;
 }
 
 pub fn colorIndex(name: []const u8) ?usize {
@@ -49,7 +99,8 @@ pub const note_size = 18.0;
 
 /// One annotation. Geometry is in page points with a top-left origin.
 /// Markup uses rects (one per line); notes use rects[0] as the icon box;
-/// ink uses strokes.
+/// ink uses strokes; text boxes use rects[0] as the box and contents as
+/// the text.
 pub const Annot = struct {
     id: u64 = 0,
     kind: Kind,
@@ -59,6 +110,11 @@ pub const Annot = struct {
     strokes: []const []const Point = &.{},
     contents: []const u8 = "",
     text: []const u8 = "",
+    /// Text boxes: font size in points, frame, and wrap width in points
+    /// (0: the box grows with the text).
+    font_size: f64 = 12,
+    box: Box = .none,
+    width: f64 = 0,
 
     pub fn clone(a: Annot, gpa: std.mem.Allocator) !Annot {
         var out = a;
@@ -87,6 +143,16 @@ pub const Annot = struct {
         gpa.free(a.strokes);
         gpa.free(a.contents);
         gpa.free(a.text);
+    }
+
+    /// A copy moved by (dx, dy) points; caller frees.
+    pub fn offset(a: Annot, gpa: std.mem.Allocator, dx: f64, dy: f64) !Annot {
+        const out = try a.clone(gpa);
+        for (@constCast(out.rects)) |*r| r.* = .{ .x1 = r.x1 + dx, .y1 = r.y1 + dy, .x2 = r.x2 + dx, .y2 = r.y2 + dy };
+        for (out.strokes) |st| for (@constCast(st)) |*p| {
+            p.* = .{ .x = p.x + dx, .y = p.y + dy };
+        };
+        return out;
     }
 
     pub fn bounds(a: Annot) Rect {
@@ -390,4 +456,29 @@ test "json round trip" {
     try std.testing.expectEqual(@as(f64, 4), t.items.items[0].strokes[0][1].y);
     try std.testing.expectEqualStrings("word", t.items.items[1].text);
     try std.testing.expectEqual(@as(u64, 3), t.next_id);
+}
+
+test "text box fields survive json and offset" {
+    const gpa = std.testing.allocator;
+    var store = Store.init(gpa);
+    defer store.deinit();
+    const rect = [1]Rect{.{ .x1 = 10, .y1 = 20, .x2 = 60, .y2 = 40 }};
+    const id = try store.add(.{ .kind = .freetext, .page = 1, .color = text_black, .rects = &rect, .contents = "hello", .font_size = 18, .box = .border, .width = 50 });
+    const json = try store.toJson(gpa, "file:///x.pdf", .{});
+    defer gpa.free(json);
+    const loaded = try fromJson(gpa, json);
+    defer loaded.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), loaded.items.len);
+    const a = loaded.items[0];
+    try std.testing.expectEqual(Kind.freetext, a.kind);
+    try std.testing.expectEqual(Box.border, a.box);
+    try std.testing.expectEqual(@as(f64, 18), a.font_size);
+    try std.testing.expectEqual(@as(f64, 50), a.width);
+    try std.testing.expectEqualStrings("hello", a.contents);
+    const moved = try store.get(id).?.offset(gpa, 5, -2);
+    defer moved.free(gpa);
+    try std.testing.expectEqual(@as(f64, 15), moved.rects[0].x1);
+    try std.testing.expectEqual(@as(f64, 18), moved.rects[0].y1);
+    try std.testing.expectEqual(@as(u32, 0xffe066), tintOf(colorFor(.freetext, 0)));
+    try std.testing.expect(Kind.freetext.movable() and !Kind.highlight.movable());
 }
