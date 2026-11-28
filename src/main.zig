@@ -14,4 +14,5 @@ test {
     _ = @import("annotations.zig");
     _ = @import("document.zig");
     _ = @import("viewer.zig");
+    _ = @import("pdfap.zig");
 }

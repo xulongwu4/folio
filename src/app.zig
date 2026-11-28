@@ -87,7 +87,110 @@ const NoteTarget = union(enum) { none, annot: u64, new: viewer_mod.PagePoint };
 const FtTarget = NoteTarget;
 
 /// Style of the last text box, used for the next new one.
-var ft_last: struct { color: u32 = annotations.text_black, size: f64 = 12, box: annotations.Box = .none } = .{};
+var ft_last: struct {
+    color: u32 = annotations.text_black,
+    size: f64 = 12,
+    box: annotations.Box = .none,
+    font: freetext.FontName = .{},
+} = .{};
+
+/// Font family for the next new text box: the last one used, at first
+/// the interface font.
+fn lastFont() []const u8 {
+    if (ft_last.font.len == 0) freetext.systemFamily(&ft_last.font);
+    return ft_last.font.get();
+}
+
+fn setLast(a: annotations.Annot) void {
+    ft_last.color = a.color;
+    ft_last.size = a.font_size;
+    ft_last.box = a.box;
+    ft_last.font.set(freetext.family(a));
+}
+
+/// Fonts that Ctrl+F cycles through: the interface, document, serif and
+/// monospace fonts, without repeats.
+var font_ring: [4]freetext.FontName = undefined;
+var font_ring_len: usize = 0;
+
+fn fontRing() []const freetext.FontName {
+    if (font_ring_len > 0) return font_ring[0..font_ring_len];
+    var cands: [4]freetext.FontName = .{ .{}, .{}, .{}, .{} };
+    freetext.systemFamily(&cands[0]);
+    documentFamily(&cands[1]);
+    freetext.resolveFamily("Serif", &cands[2]);
+    freetext.resolveFamily("Monospace", &cands[3]);
+    for (cands) |cand| {
+        if (cand.len == 0) continue;
+        var dup = false;
+        for (font_ring[0..font_ring_len]) |fm| {
+            if (std.ascii.eqlIgnoreCase(fm.get(), cand.get())) dup = true;
+        }
+        if (!dup) {
+            font_ring[font_ring_len] = cand;
+            font_ring_len += 1;
+        }
+    }
+    return font_ring[0..font_ring_len];
+}
+
+/// The GNOME document font, if the desktop has one.
+fn documentFamily(out: *freetext.FontName) void {
+    const src = c.g_settings_schema_source_get_default() orelse return;
+    const schema = c.g_settings_schema_source_lookup(src, "org.gnome.desktop.interface", 1) orelse return;
+    defer c.g_settings_schema_unref(schema);
+    if (c.g_settings_schema_has_key(schema, "document-font-name") == 0) return;
+    const settings = c.g_settings_new_full(schema, null, null) orelse return;
+    defer c.g_object_unref(settings);
+    const name = c.g_settings_get_string(settings, "document-font-name");
+    defer c.g_free(name);
+    const desc = c.pango_font_description_from_string(name) orelse return;
+    defer c.pango_font_description_free(desc);
+    const fam = c.pango_font_description_get_family(desc) orelse return;
+    freetext.resolveFamily(std.mem.span(fam), out);
+}
+
+/// The next font after name in the Ctrl+F ring.
+fn nextFont(name: []const u8) []const u8 {
+    const ring = fontRing();
+    if (ring.len == 0) return name;
+    for (ring, 0..) |*fm, i| {
+        if (std.ascii.eqlIgnoreCase(fm.get(), name)) return ring[(i + 1) % ring.len].get();
+    }
+    return ring[0].get();
+}
+
+/// The installed family named by a ":font" argument: a family name or a
+/// unique prefix of one, ignoring case, or system, sans, serif or monospace.
+fn matchFamily(arg: []const u8, out: *freetext.FontName) bool {
+    if (std.ascii.eqlIgnoreCase(arg, "system")) {
+        freetext.systemFamily(out);
+        return true;
+    }
+    for ([_][]const u8{ "sans", "sans-serif", "serif", "monospace", "mono" }) |alias| {
+        if (std.ascii.eqlIgnoreCase(arg, alias)) {
+            freetext.resolveFamily(if (alias[0] == 'm') "Monospace" else if (alias.len == 5) "Serif" else "Sans", out);
+            return true;
+        }
+    }
+    const fams = freetext.listFamilies(gpa) catch return false;
+    defer freetext.freeFamilies(gpa, fams);
+    var found: ?[]const u8 = null;
+    var count: usize = 0;
+    for (fams) |fm| {
+        if (std.ascii.eqlIgnoreCase(fm, arg)) {
+            out.set(fm);
+            return true;
+        }
+        if (fm.len >= arg.len and std.ascii.eqlIgnoreCase(fm[0..arg.len], arg)) {
+            found = fm;
+            count += 1;
+        }
+    }
+    if (count != 1) return false;
+    out.set(found.?);
+    return true;
+}
 /// Numbers for the per-pane CSS class of the text box editor.
 var ft_counter: u32 = 0;
 
@@ -151,7 +254,7 @@ const Pane = struct {
     ft_css: *c.GtkCssProvider,
     ft_ctls: [2]*c.GtkEventController,
     ft_id: u32,
-    ft_btns: [3]*c.GtkWidget,
+    ft_btns: [4]*c.GtkWidget,
     ft_target: FtTarget = .none,
     ft_page: u32 = 0,
     ft_x: f64 = 0,
@@ -160,6 +263,7 @@ const Pane = struct {
     ft_size: f64 = 12,
     ft_box: annotations.Box = .none,
     ft_width: f64 = 0,
+    ft_font: freetext.FontName = .{},
     /// Zoom and night mode the editor style was made for.
     ft_scale: f64 = 0,
     ft_night: bool = false,
@@ -195,8 +299,8 @@ const Pane = struct {
         c.gtk_box_append(@ptrCast(@alignCast(annot_box)), c.gtk_separator_new(c.GTK_ORIENTATION_VERTICAL));
         actionButton(annot_box, "document-edit-symbolic", null, "Edit Note (e)", 1, &onAnnotAction, self);
         actionButton(annot_box, "user-trash-symbolic", null, "Delete (d)", 2, &onAnnotAction, self);
-        var ft_btns: [3]*c.GtkWidget = undefined;
-        for ([_][*:0]const u8{ "A\u{2212}", "A+", "Box" }, [_][*:0]const u8{ "Smaller Text (<)", "Larger Text (>)", "Frame: None, Fill or Border (B)" }, 0..) |label, tip, i| {
+        var ft_btns: [4]*c.GtkWidget = undefined;
+        for ([_][*:0]const u8{ "A\u{2212}", "A+", "Box", "Font\u{2026}" }, [_][*:0]const u8{ "Smaller Text (<)", "Larger Text (>)", "Frame: None, Fill or Border (B)", "Font (:font)" }, 0..) |label, tip, i| {
             actionButton(annot_box, null, label, tip, 3 + i, &onAnnotAction, self);
             ft_btns[i] = c.gtk_widget_get_last_child(annot_box).?;
         }
@@ -531,12 +635,13 @@ const Pane = struct {
         }
         var err: ?*c.GError = null;
         defer if (err) |e| c.g_error_free(e);
-        const in_place = book.write(target, &err) catch |e| {
+        const w = book.write(target, &err) catch |e| {
             return self.toast("Could not save: {s}", .{if (err) |x| gtk.cstr(x.message) else @errorName(e)});
         };
-        if (!in_place) return self.toast("Saved a copy with annotations to {s}", .{path.?});
+        const note = if (w.fonts) "" else "  \u{00b7}  text box fonts not embedded";
+        if (!w.in_place) return self.toast("Saved a copy with annotations to {s}{s}", .{ path.?, note });
         refreshReaders(book);
-        self.toast("Saved annotations into the PDF", .{});
+        self.toast("Saved annotations into the PDF{s}", .{note});
     }
 
     fn annotsEdited(self: *Pane) void {
@@ -736,10 +841,76 @@ const Pane = struct {
         var rect: [1]annotations.Rect = undefined;
         freetext.fit(&u, &rect, a.rects[0].x1, a.rects[0].y1);
         self.store().update(id, u) catch return true;
-        ft_last = .{ .color = u.color, .size = u.font_size, .box = u.box };
+        setLast(u);
         self.annotsEdited();
         onModeChanged(self);
         return true;
+    }
+
+    /// Set the font of a text box that is not being edited.
+    fn setBoxFont(self: *Pane, id: u64, name: []const u8) void {
+        const a = self.store().get(id) orelse return;
+        if (a.kind != .freetext or a.rects.len == 0) return;
+        if (std.mem.eql(u8, freetext.family(a.*), name)) return;
+        var u = a.*;
+        u.font = name;
+        var rect: [1]annotations.Rect = undefined;
+        freetext.fit(&u, &rect, a.rects[0].x1, a.rects[0].y1);
+        self.store().update(id, u) catch return;
+        setLast(u);
+        self.annotsEdited();
+        onModeChanged(self);
+    }
+
+    /// Apply a ":font" command to the text box being edited or selected,
+    /// and to new text boxes.
+    fn fontCommand(self: *Pane, arg: ?[]const u8) void {
+        const sel: ?*const annotations.Annot = if (self.viewer.selectedAnnot()) |id| self.store().get(id) else null;
+        const box = if (sel) |a| (if (a.kind == .freetext) a else null) else null;
+        const name = arg orelse {
+            if (box) |a| return self.toast("Text box font: {s}", .{freetext.family(a.*)});
+            return self.toast("Font for new text boxes: {s}", .{lastFont()});
+        };
+        var fam: freetext.FontName = .{};
+        if (!matchFamily(name, &fam)) return self.toast("No installed font matches \u{201c}{s}\u{201d}", .{name});
+        ft_last.font = fam;
+        if (box) |a| return self.setBoxFont(a.id, fam.get());
+        self.toast("New text boxes use {s}", .{fam.get()});
+    }
+
+    const FontPick = struct { pane: *Pane, id: u64 };
+
+    fn chooseFont(self: *Pane, id: u64) void {
+        const a = self.store().get(id) orelse return;
+        const pick = gpa.create(FontPick) catch return;
+        pick.* = .{ .pane = self, .id = id };
+        const dialog = c.gtk_font_dialog_new();
+        c.gtk_font_dialog_set_title(dialog, "Text Box Font");
+        var initial: ?*c.PangoFontFamily = null;
+        if (c.pango_cairo_font_map_get_default()) |map| {
+            var buf: [130]u8 = undefined;
+            const fam = freetext.family(a.*);
+            const n = @min(fam.len, buf.len - 1);
+            @memcpy(buf[0..n], fam[0..n]);
+            buf[n] = 0;
+            initial = c.pango_font_map_get_family(map, @ptrCast(&buf));
+        }
+        c.gtk_font_dialog_choose_family(dialog, self.win.window, initial, null, &onFontChosen, pick);
+    }
+
+    fn onFontChosen(src: ?*c.GObject, res: ?*c.GAsyncResult, data: ?*anyopaque) callconv(.c) void {
+        const pick: *FontPick = @ptrCast(@alignCast(data));
+        defer gpa.destroy(pick);
+        const dialog: *c.GtkFontDialog = @ptrCast(@alignCast(src));
+        defer c.g_object_unref(dialog);
+        const fam = c.gtk_font_dialog_choose_family_finish(dialog, res, null) orelse return;
+        defer c.g_object_unref(fam);
+        const name = c.pango_font_family_get_name(fam) orelse return;
+        for (panes.items) |p| if (p == pick.pane) {
+            ft_last.font.set(std.mem.span(name));
+            p.setBoxFont(pick.id, std.mem.span(name));
+            return;
+        };
     }
 
     // ----- inline text box editor -----
@@ -778,6 +949,7 @@ const Pane = struct {
                 self.ft_size = a.font_size;
                 self.ft_box = a.box;
                 self.ft_width = a.width;
+                self.ft_font.set(freetext.family(a.*));
                 body = a.contents;
                 v.selectAnnot(id);
                 v.revealAnnot(id);
@@ -790,6 +962,7 @@ const Pane = struct {
                 self.ft_size = ft_last.size;
                 self.ft_box = ft_last.box;
                 self.ft_width = 0;
+                self.ft_font.set(lastFont());
                 v.selectAnnot(null);
             },
         }
@@ -833,6 +1006,7 @@ const Pane = struct {
         a.font_size = self.ft_size;
         a.box = self.ft_box;
         a.width = self.ft_width;
+        a.font = self.ft_font.get();
         var rect: [1]annotations.Rect = undefined;
         freetext.fit(&a, &rect, self.ft_x, self.ft_y);
         var changed = false;
@@ -850,6 +1024,7 @@ const Pane = struct {
                     changed = true;
                 } else if (!std.mem.eql(u8, old.contents, a.contents) or old.color != a.color or
                     old.font_size != a.font_size or old.box != a.box or old.width != a.width or
+                    !std.mem.eql(u8, freetext.family(old.*), a.font) or
                     old.rects.len != 1 or !std.meta.eql(old.rects[0], rect[0]))
                 {
                     st.update(id, a) catch return;
@@ -857,7 +1032,7 @@ const Pane = struct {
                 }
             },
         }
-        if (body.len > 0) ft_last = .{ .color = a.color, .size = a.font_size, .box = a.box };
+        if (body.len > 0) setLast(a);
         if (changed) {
             if (quiet) {
                 book.scheduleSave();
@@ -888,7 +1063,7 @@ const Pane = struct {
             \\.ft-{d}, .ft-{d} > text {{ background: {s}; color: #{x:0>6}; caret-color: #{x:0>6}; font-family: "{s}"; font-size: {d:.3}px; padding: 0; }}
             \\.ft-{d} {{ box-shadow: {s}; outline: 1px dashed var(--accent-color, #3584e4); outline-offset: 2px; }}
             \\.ft-{d} > text > selection {{ background: alpha(var(--accent-bg-color, #3584e4), 0.3); color: #{x:0>6}; }}
-        , .{ self.ft_id, self.ft_id, bg, color, color, freetext.font_family, self.ft_size * s, self.ft_id, border, self.ft_id, color });
+        , .{ self.ft_id, self.ft_id, bg, color, color, self.ft_font.get(), self.ft_size * s, self.ft_id, border, self.ft_id, color });
         c.gtk_css_provider_load_from_string(self.ft_css, css_text.ptr);
         const m: c_int = @intFromFloat(@round(freetext.pad * s));
         c.gtk_text_view_set_left_margin(self.ft_view, m);
@@ -906,7 +1081,7 @@ const Pane = struct {
         const s = v.scale;
         const raw = self.ftText();
         defer c.g_free(raw);
-        const sz = freetext.measure(gtk.cstr(raw), self.ft_size, self.ft_width);
+        const sz = freetext.measure(gtk.cstr(raw), self.ft_size, self.ft_width, self.ft_font.get());
         const pt = v.toWidget(self.ft_page, self.ft_x, self.ft_y);
         var min: c_int = 0;
         var nat: c_int = 0;
@@ -944,6 +1119,12 @@ const Pane = struct {
             c.GDK_KEY_equal, c.GDK_KEY_plus, c.GDK_KEY_KP_Add => self.ft_size = freetext.stepSize(self.ft_size, true),
             c.GDK_KEY_minus, c.GDK_KEY_KP_Subtract => self.ft_size = freetext.stepSize(self.ft_size, false),
             c.GDK_KEY_b => self.ft_box = self.ft_box.next(),
+            c.GDK_KEY_f => {
+                const next = nextFont(self.ft_font.get());
+                var copy: freetext.FontName = .{};
+                copy.set(next);
+                self.ft_font = copy;
+            },
             else => return 0,
         }
         self.ftRestyle();
@@ -967,7 +1148,7 @@ const Pane = struct {
     fn modeText(self: *Pane) ?[:0]const u8 {
         const v = self.viewer;
         const color = annotations.palette[v.color_idx].name;
-        if (self.ft_target != .none) return gtk.printZ(&self.mode_buf, "TEXT  \u{00b7}  {s}  {d}pt  {s}  \u{00b7}  Ctrl+1\u{2013}6 color  Ctrl+0 black  Ctrl+= Ctrl+- size  Ctrl+B frame  \u{00b7}  Esc done", .{ colorName(self.ft_color), self.ft_size, self.ft_box.label() });
+        if (self.ft_target != .none) return gtk.printZ(&self.mode_buf, "TEXT  \u{00b7}  {s}  {s}  {d}pt  {s}  \u{00b7}  Ctrl+1\u{2013}6 color  Ctrl+0 black  Ctrl+= Ctrl+- size  Ctrl+B frame  Ctrl+F font  \u{00b7}  Esc done", .{ self.ft_font.get(), colorName(self.ft_color), self.ft_size, self.ft_box.label() });
         return switch (v.mode) {
             .hint => "Type the label of a word  \u{00b7}  Esc cancels",
             .visual => gtk.printZ(&self.mode_buf, "VISUAL  \u{00b7}  {s}  \u{00b7}  a highlight  u underline  x strike  n note  y copy  \u{00b7}  1\u{2013}6 color", .{color}),
@@ -975,7 +1156,7 @@ const Pane = struct {
             .normal => blk: {
                 const id = v.selectedAnnot() orelse break :blk null;
                 const a = self.store().get(id) orelse break :blk null;
-                if (a.kind == .freetext) break :blk gtk.printZ(&self.mode_buf, "Text  \u{00b7}  {s}  {d}pt  {s}  \u{00b7}  e edit  1\u{2013}6 0 color  < > size  B frame  HJKL move  d delete  \u{00b7}  Esc", .{ colorName(a.color), a.font_size, a.box.label() });
+                if (a.kind == .freetext) break :blk gtk.printZ(&self.mode_buf, "Text  \u{00b7}  {s}  {s}  {d}pt  {s}  \u{00b7}  e edit  1\u{2013}6 0 color  < > size  B frame  HJKL move  d delete  \u{00b7}  Esc", .{ freetext.family(a.*), colorName(a.color), a.font_size, a.box.label() });
                 if (a.kind.movable()) break :blk gtk.printZ(&self.mode_buf, "{s}  \u{00b7}  1\u{2013}6 color  e note  HJKL move  d delete  \u{00b7}  Esc", .{a.kind.label()});
                 break :blk gtk.printZ(&self.mode_buf, "{s}  \u{00b7}  1\u{2013}6 color  e note  d delete  \u{00b7}  Esc", .{a.kind.label()});
             },
@@ -1159,6 +1340,7 @@ const Pane = struct {
             3 => _ = self.ftStyle(id, .smaller),
             4 => _ = self.ftStyle(id, .larger),
             5 => _ = self.ftStyle(id, .box),
+            6 => return self.chooseFont(id),
             else => {},
         }
         _ = c.gtk_widget_grab_focus(self.viewer.area);
@@ -2061,11 +2243,47 @@ const Reader = struct {
 
     fn completeBar(self: *Reader) void {
         if (self.bar_mode != .command) return;
+        if (self.completeFont()) return;
         const name = commands.complete(self.barText()) orelse return;
         var buf: [64]u8 = undefined;
         c.gtk_editable_set_text(@ptrCast(@alignCast(self.bar_entry)), gtk.printZ(&buf, "{s} ", .{name}));
         c.gtk_editable_set_position(@ptrCast(@alignCast(self.bar_entry)), -1);
     }
+    /// Complete the family of ":font <prefix>" to the longest common prefix
+    /// of the installed families that match.
+    fn completeFont(self: *Reader) bool {
+        const text = std.mem.trimStart(u8, self.barText(), " ");
+        const sp = std.mem.indexOfScalar(u8, text, ' ') orelse return false;
+        const spec = commands.resolve(text[0..sp]) orelse return false;
+        if (!std.mem.eql(u8, spec.name, "font")) return false;
+        const arg = std.mem.trimStart(u8, text[sp..], " ");
+        const fams = freetext.listFamilies(gpa) catch return true;
+        defer freetext.freeFamilies(gpa, fams);
+        var common: ?[]const u8 = null;
+        var count: usize = 0;
+        for (fams) |fm| {
+            if (fm.len < arg.len or !std.ascii.eqlIgnoreCase(fm[0..arg.len], arg)) continue;
+            count += 1;
+            if (common) |cm| {
+                var n: usize = 0;
+                while (n < cm.len and n < fm.len and std.ascii.toLower(cm[n]) == std.ascii.toLower(fm[n])) n += 1;
+                common = cm[0..n];
+            } else common = fm;
+        }
+        const best = common orelse {
+            self.toast("No installed font starts with \u{201c}{s}\u{201d}", .{arg});
+            return true;
+        };
+        if (best.len <= arg.len and count > 1) {
+            self.toast("{d} fonts start with \u{201c}{s}\u{201d}", .{ count, arg });
+            return true;
+        }
+        var buf: [256]u8 = undefined;
+        c.gtk_editable_set_text(@ptrCast(@alignCast(self.bar_entry)), gtk.printZ(&buf, "font {s}", .{best}));
+        c.gtk_editable_set_position(@ptrCast(@alignCast(self.bar_entry)), -1);
+        return true;
+    }
+
     fn runCommand(self: *Reader, text: []const u8) void {
         const pane = self.active orelse return;
         const v = pane.viewer;
@@ -2097,6 +2315,7 @@ const Reader = struct {
             .write => |path| pane.writeAnnots(path),
             .annotations => self.toggleSidebar("annotations"),
             .color => |i| if (v.selectedAnnot()) |id| pane.recolorAnnot(id, i) else v.setColor(i),
+            .font => |arg| pane.fontCommand(arg),
             .draw => v.setDrawMode(v.mode != .draw),
             .usage => |u| self.toast("Usage: :{s}", .{u}),
             .unknown => |w| self.toast("Unknown command: {s}", .{w}),
@@ -2626,6 +2845,7 @@ const help_sections = [_]HelpSection{
         .{ "Add a sticky note", "c" },
         .{ "Add a text box (or double-click the page)", "<shift>t" },
         .{ "Text box: color, size and frame while typing", "<ctrl>1 <ctrl>0 <ctrl>equal <ctrl>minus <ctrl>b" },
+        .{ "Text box: cycle the font while typing", "<ctrl>f" },
         .{ "Selected text box: size and frame", "less greater <shift>b" },
         .{ "Move the selected note, drawing or text box", "<shift>h <shift>j <shift>k <shift>l" },
         .{ "Draw freehand", "<shift>d" },

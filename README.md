@@ -132,6 +132,7 @@ While you type:
 | Ctrl-1 to Ctrl-6, Ctrl-0 | Text color from the palette, or black |
 | Ctrl-= / Ctrl-- | Larger / smaller text |
 | Ctrl-b | Cycle the box style: no box, filled, bordered |
+| Ctrl-f | Cycle the font: system, document, serif, monospace |
 
 With a text box selected:
 
@@ -145,8 +146,17 @@ With a text box selected:
 
 You can also drag a box to move it. Drag its right edge to set a fixed width;
 the text then wraps inside the box. A new box grows with the text until you do.
-Text boxes are saved into the PDF as standard FreeText annotations, so other
-PDF viewers show them.
+New text boxes use the system interface font (the font GTK uses, such as
+"Sans"). Each box keeps its own font. To use another installed font, type
+`:font <family>` (Tab completes family names) or click a box and choose
+"Font…". `:font` changes the selected box and the font for new boxes;
+`:font system`, `:font serif` and `:font monospace` pick those defaults.
+
+Text boxes are saved into the PDF as standard FreeText annotations. Folio also
+writes an appearance for each box with the glyphs it uses from its font
+embedded, so other PDF viewers show the same font and line breaks. If that
+step fails (for example in an encrypted PDF), Folio says so; the boxes are
+still saved, and other viewers draw them in a standard font.
 
 ## Commands
 
@@ -159,7 +169,7 @@ Type ":" and then a command. Unique prefixes work, and Tab completes.
     :tabnew [path]    :tabclose        :split [path]    :vsplit [path]
     :close            :only
     :write [path]     :annotations     :color yellow|green|blue|pink|orange|purple
-    :draw
+    :draw             :font [family]
 
 ## Layout
 
@@ -171,6 +181,8 @@ Type ":" and then a command. Unique prefixes work, and Tab completes.
     src/viewer.zig     page canvas: scrolling, zoom, render cache, search
     src/document.zig   Poppler wrapper: pages, outline, search, rendering, recolor,
                        annotation import and export
+    src/freetext.zig   text box layout, fonts and drawing
+    src/pdfap.zig      text box appearance streams with embedded font subsets
     src/annotations.zig  annotation model, undo/redo store, JSON sidecar (tested)
     src/text.zig       page text: hit testing, motions, selection quads, hints (tested)
     src/layout.zig     continuous page layout math (pure, tested)

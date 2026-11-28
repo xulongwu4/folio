@@ -158,13 +158,20 @@ pub const Book = struct {
 
     /// Save the annotations into the PDF, or into a copy at target.
     /// Returns true when the PDF itself was written.
-    pub fn write(self: *Book, target: ?*c.GFile, err: *?*c.GError) !bool {
-        try self.doc.save(gpa, self.store.items.items, target, err);
-        if (target) |t| if (c.g_file_equal(t, self.doc.file) == 0) return false;
+    pub const Written = struct {
+        /// The annotations went into the document's own file.
+        in_place: bool,
+        /// Text boxes carry their fonts (false: viewers fall back to Helvetica).
+        fonts: bool,
+    };
+
+    pub fn write(self: *Book, target: ?*c.GFile, err: *?*c.GError) !Written {
+        const fonts = try self.doc.save(gpa, self.store.items.items, target, err);
+        if (target) |t| if (c.g_file_equal(t, self.doc.file) == 0) return .{ .in_place = false, .fonts = fonts };
         self.store.dirty = false;
         self.store.version +%= 1;
         self.fp = self.doc.fingerprint();
         self.save();
-        return true;
+        return .{ .in_place = true, .fonts = fonts };
     }
 };

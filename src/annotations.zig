@@ -115,6 +115,8 @@ pub const Annot = struct {
     font_size: f64 = 12,
     box: Box = .none,
     width: f64 = 0,
+    /// Text boxes: font family; empty means Helvetica (older files).
+    font: []const u8 = "",
 
     pub fn clone(a: Annot, gpa: std.mem.Allocator) !Annot {
         var out = a;
@@ -134,6 +136,8 @@ pub const Annot = struct {
         out.contents = try gpa.dupe(u8, a.contents);
         errdefer gpa.free(out.contents);
         out.text = try gpa.dupe(u8, a.text);
+        errdefer gpa.free(out.text);
+        out.font = try gpa.dupe(u8, a.font);
         return out;
     }
 
@@ -143,6 +147,7 @@ pub const Annot = struct {
         gpa.free(a.strokes);
         gpa.free(a.contents);
         gpa.free(a.text);
+        gpa.free(a.font);
     }
 
     /// A copy moved by (dx, dy) points; caller frees.
@@ -463,7 +468,7 @@ test "text box fields survive json and offset" {
     var store = Store.init(gpa);
     defer store.deinit();
     const rect = [1]Rect{.{ .x1 = 10, .y1 = 20, .x2 = 60, .y2 = 40 }};
-    const id = try store.add(.{ .kind = .freetext, .page = 1, .color = text_black, .rects = &rect, .contents = "hello", .font_size = 18, .box = .border, .width = 50 });
+    const id = try store.add(.{ .kind = .freetext, .page = 1, .color = text_black, .rects = &rect, .contents = "hello", .font_size = 18, .box = .border, .width = 50, .font = "Figtree" });
     const json = try store.toJson(gpa, "file:///x.pdf", .{});
     defer gpa.free(json);
     const loaded = try fromJson(gpa, json);
@@ -475,6 +480,7 @@ test "text box fields survive json and offset" {
     try std.testing.expectEqual(@as(f64, 18), a.font_size);
     try std.testing.expectEqual(@as(f64, 50), a.width);
     try std.testing.expectEqualStrings("hello", a.contents);
+    try std.testing.expectEqualStrings("Figtree", a.font);
     const moved = try store.get(id).?.offset(gpa, 5, -2);
     defer moved.free(gpa);
     try std.testing.expectEqual(@as(f64, 15), moved.rects[0].x1);

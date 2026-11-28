@@ -5,6 +5,7 @@ const layout = @import("layout.zig");
 const text = @import("text.zig");
 const annotations = @import("annotations.zig");
 const freetext = @import("freetext.zig");
+const pdfap = @import("pdfap.zig");
 const Annot = annotations.Annot;
 
 pub const OutlineItem = struct {
@@ -51,6 +52,9 @@ pub const Document = struct {
     file: *c.GFile,
     pages: []*c.PopplerPage,
     sizes: []layout.Size,
+    /// Size of the file when it was opened. poppler saves by appending
+    /// an update to these bytes.
+    base_size: u64 = 0,
 
     pub fn open(gpa: std.mem.Allocator, file: *c.GFile, err: *?*c.GError) !Document {
         const doc = c.poppler_document_new_from_gfile(file, null, null, @ptrCast(err)) orelse return error.OpenFailed;
@@ -68,7 +72,12 @@ pub const Document = struct {
             sizes[i] = .{ .w = @max(w, 1), .h = @max(h, 1) };
         }
         _ = c.g_object_ref(file);
-        return .{ .doc = doc, .file = file, .pages = pages, .sizes = sizes };
+        var base_size: u64 = 0;
+        if (c.g_file_query_info(file, "standard::size", c.G_FILE_QUERY_INFO_NONE, null, null)) |info| {
+            base_size = @intCast(@max(0, c.g_file_info_get_size(info)));
+            c.g_object_unref(info);
+        }
+        return .{ .doc = doc, .file = file, .pages = pages, .sizes = sizes, .base_size = base_size };
     }
 
     pub fn deinit(self: *Document, gpa: std.mem.Allocator) void {
@@ -311,8 +320,18 @@ pub const Document = struct {
                             c.g_free(col);
                         }
                         if (c.poppler_annot_free_text_get_font_desc(ft)) |fd| {
+                            defer c.poppler_font_description_free(fd);
                             if (fd.*.size_pt > 0) a.font_size = std.math.clamp(fd.*.size_pt, 4, 144);
-                            c.poppler_font_description_free(fd);
+                            if (fd.*.font_name != null) {
+                                // The name in the appearance string is a font resource name;
+                                // keep it only when it names an installed family.
+                                var nb: [128]u8 = undefined;
+                                const name = pdfap.decodeName(&nb, std.mem.span(@as([*:0]const u8, @ptrCast(fd.*.font_name))));
+                                var got: freetext.FontName = .{};
+                                freetext.resolveFamily(name, &got);
+                                if (!std.ascii.eqlIgnoreCase(name, freetext.legacy_family) and std.ascii.eqlIgnoreCase(name, got.get()))
+                                    a.font = try gpa.dupe(u8, got.get());
+                            }
                         }
                         var bw: f64 = 0;
                         a.box = if (fill != null) .fill else if (c.poppler_annot_get_border_width(annot, &bw) != 0 and bw > 0) .border else .none;
@@ -325,6 +344,7 @@ pub const Document = struct {
                 a.strokes = strokes.items;
                 const owned = try a.clone(gpa);
                 gpa.free(a.text);
+                gpa.free(a.font);
                 try out.append(gpa, owned);
             }
         }
@@ -332,9 +352,14 @@ pub const Document = struct {
 
     /// Replace the editable native annotations with items, then save the
     /// PDF to target, or over the original file when target is null.
-    pub fn save(self: Document, gpa: std.mem.Allocator, items: []const Annot, target: ?*c.GFile, err: *?*c.GError) !void {
+    /// Save the annotations into the PDF, or into a copy at target.
+    /// Returns false when text boxes were saved without their fonts.
+    pub fn save(self: Document, gpa: std.mem.Allocator, items: []const Annot, target: ?*c.GFile, err: *?*c.GError) !bool {
         try self.applyAnnots(gpa, items);
-        if (target) |t| if (c.g_file_equal(t, self.file) == 0) return saveTo(self, t, err);
+        if (target) |t| if (c.g_file_equal(t, self.file) == 0) {
+            try saveTo(self, t, err);
+            return self.embedFonts(gpa, t, items);
+        };
         const path = c.g_file_get_path(self.file) orelse return error.NotLocal;
         defer c.g_free(path);
         const tmp_path = try std.mem.concatWithSentinel(gpa, u8, &.{ std.mem.span(@as([*:0]const u8, @ptrCast(path))), ".folio-tmp" }, 0);
@@ -342,10 +367,26 @@ pub const Document = struct {
         const tmp = c.g_file_new_for_path(tmp_path.ptr) orelse return error.SaveFailed;
         defer c.g_object_unref(tmp);
         try saveTo(self, tmp, err);
+        const fonts = self.embedFonts(gpa, tmp, items);
         if (c.g_file_move(tmp, self.file, c.G_FILE_COPY_OVERWRITE, null, null, null, @ptrCast(err)) == 0) {
             _ = c.g_file_delete(tmp, null, null);
             return error.SaveFailed;
         }
+        return fonts;
+    }
+
+    /// Give the text boxes in a file poppler just saved appearance
+    /// streams with their fonts embedded.
+    fn embedFonts(self: Document, gpa: std.mem.Allocator, file: *c.GFile, items: []const Annot) bool {
+        for (items) |a| {
+            if (a.kind != .freetext) continue;
+            _ = pdfap.embed(gpa, file, self.base_size, items, self.sizes) catch |e| {
+                std.log.warn("text box fonts not embedded: {s}", .{@errorName(e)});
+                return false;
+            };
+            return true;
+        }
+        return true;
     }
 
     fn saveTo(self: Document, file: *c.GFile, err: *?*c.GError) !void {
@@ -400,7 +441,7 @@ pub const Document = struct {
                 // The font color draws the text and border; the annotation
                 // color is the fill.
                 const ft: *c.PopplerAnnotFreeText = @ptrCast(annot);
-                const fd = c.poppler_font_description_new(freetext.font_family);
+                const fd = c.poppler_font_description_new(freetext.legacy_family);
                 defer c.poppler_font_description_free(fd);
                 fd.*.size_pt = a.font_size;
                 c.poppler_annot_free_text_set_font_desc(ft, fd);

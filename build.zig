@@ -12,6 +12,7 @@ pub fn build(b: *std.Build) void {
     });
     c.linkSystemLibrary("libadwaita-1", .{});
     c.linkSystemLibrary("poppler-glib", .{});
+    c.linkSystemLibrary("harfbuzz-subset", .{});
     const c_mod = c.createModule();
 
     const exe = b.addExecutable(.{
