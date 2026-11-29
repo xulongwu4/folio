@@ -1418,6 +1418,10 @@ pub const Viewer = struct {
             b.add(left + r.x1 * s, top + r.y1 * s, left + r.x2 * s, top + r.y2 * s);
             // Note icons keep a minimum size on screen.
             if (a.kind == .note) b.add(left + r.x1 * s, top + r.y1 * s, left + r.x1 * s + 14, top + r.y1 * s + 15);
+            if (hasNoteFlag(a)) {
+                const g = noteFlag(a, left, top, s);
+                b.add(g.x - g.size, g.y - g.out - 1, g.x + g.out + 1, g.y + g.size);
+            }
         };
         const live_here = self.stroke_page == page and (self.drag_mode == .ink or self.drag_mode == .shape);
         if (layer == .multiply and live_here and self.tool == .marker) return whole;
@@ -1994,19 +1998,36 @@ pub fn drawAnnot(cr: *c.cairo_t, a: annotations.Annot, left: f64, top: f64, s: f
         .line, .arrow, .rect, .ellipse => drawShape(cr, a, left, top, s),
         .freetext => freetext.draw(cr, a, left, top, s, night),
     }
-    if (a.contents.len > 0 and a.kind != .note and a.kind != .freetext) drawNoteFlag(cr, a, left, top, s);
+    if (hasNoteFlag(a)) drawNoteFlag(cr, a, left, top, s);
 }
 
 /// The flag on the top-right corner of an annotation that has a note: a
 /// corner tab in the dark shade of the annotation's color, sticking out
 /// of the corner so it shows against light highlights.
+fn hasNoteFlag(a: annotations.Annot) bool {
+    return a.contents.len > 0 and a.kind != .note and a.kind != .freetext;
+}
+
+const NoteFlag = struct { x: f64, y: f64, size: f64, out: f64 };
+
+/// Where the note flag of an annotation goes on screen: at the top-right
+/// corner of its last line (markup) or its extent (drawings), sized in
+/// page points so that it zooms with the document.
+fn noteFlag(a: annotations.Annot, left: f64, top: f64, s: f64) NoteFlag {
+    const markup = !a.kind.drawing() and a.rects.len > 0;
+    const r = if (markup) a.rects[a.rects.len - 1] else a.extent();
+    // 0.8 of the line height for markup; drawings use a 10 pt flag.
+    const pts = if (markup) 0.8 * (r.y2 - r.y1) else 10;
+    const size = pts * s;
+    return .{ .x = left + r.x2 * s, .y = top + r.y1 * s, .size = size, .out = size * 0.3 };
+}
+
 fn drawNoteFlag(cr: *c.cairo_t, a: annotations.Annot, left: f64, top: f64, s: f64) void {
-    // Markup ends on its last rectangle; drawings use their extent.
-    const r = if (a.kind.drawing() or a.rects.len == 0) a.extent() else a.rects[a.rects.len - 1];
-    const x = left + r.x2 * s;
-    const y = top + r.y1 * s;
-    const f = std.math.clamp((r.y2 - r.y1) * s, 12, 22);
-    const out = f * 0.3;
+    const g = noteFlag(a, left, top, s);
+    const x = g.x;
+    const y = g.y;
+    const f = g.size;
+    const out = g.out;
     var color = a.color;
     for (annotations.palette) |p| if (p.light == a.color or p.strong == a.color) {
         color = p.dark;
@@ -2019,14 +2040,14 @@ fn drawNoteFlag(cr: *c.cairo_t, a: annotations.Annot, left: f64, top: f64, s: f6
     c.cairo_close_path(cr);
     // A soft shadow, then the tab with a light rim for dark pages.
     c.cairo_save(cr);
-    c.cairo_translate(cr, 0, 1);
+    c.cairo_translate(cr, 0, @min(1, f * 0.06));
     c.cairo_set_source_rgba(cr, 0, 0, 0, 0.25);
     c.cairo_fill_preserve(cr);
     c.cairo_restore(cr);
     setRgb(cr, color, 1);
     c.cairo_fill_preserve(cr);
     c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
-    c.cairo_set_line_width(cr, 1);
+    c.cairo_set_line_width(cr, @min(1, f * 0.06));
     c.cairo_set_source_rgba(cr, 1, 1, 1, 0.7);
     c.cairo_stroke(cr);
 }
