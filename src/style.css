@@ -208,3 +208,88 @@ statuspage button.pill {
   border-radius: 999px;
   font-weight: bold;
 }
+
+/* Dialogs (keyboard shortcuts, about). With GTK_THEME set, libadwaita
+   does not load its own styles and the GTK theme has no rules for its
+   dialogs, so give them libadwaita's look. */
+floating-sheet > dimming {
+  background-color: rgb(0 0 6 / 30%);
+}
+
+floating-sheet > sheet {
+  border-radius: 15px;
+  box-shadow: 0 0 14px 2px rgb(0 0 6 / 10%), 0 4px 28px rgb(0 0 6 / 35%), 0 0 0 1px rgb(0 0 6 / 25%);
+  outline: 1px solid rgb(255 255 255 / 7%);
+  outline-offset: -1px;
+}
+
+preferencesgroup > box,
+preferencesgroup > box box.labels {
+  border-spacing: 6px;
+}
+
+preferencesgroup > box > box.header:not(.single-line) {
+  margin-bottom: 6px;
+}
+
+dialog.shortcuts preferencespage > scrolledwindow > viewport > clamp > box {
+  margin: 12px 12px 24px 12px;
+  border-spacing: 18px;
+}
+
+dialog.shortcuts .navigation-box > button {
+  border-radius: 99px;
+  padding: 3px 12px;
+}
+
+dialog.shortcuts list.boxed-list {
+  background-color: color-mix(in srgb, currentColor 6%, transparent);
+  border-radius: 12px;
+  box-shadow: 0 0 0 1px rgb(0 0 6 / 10%), 0 1px 3px 1px rgb(0 0 6 / 10%);
+}
+
+dialog.shortcuts list.boxed-list > row {
+  background: none;
+  border-bottom: 1px solid rgb(0 0 6 / 20%);
+}
+
+dialog.shortcuts list.boxed-list > row:first-child {
+  border-top-left-radius: 12px;
+  border-top-right-radius: 12px;
+}
+
+dialog.shortcuts list.boxed-list > row:last-child {
+  border-bottom: none;
+  border-bottom-left-radius: 12px;
+  border-bottom-right-radius: 12px;
+}
+
+dialog.shortcuts .shortcut-row {
+  padding: 6px 12px;
+  min-height: 36px;
+}
+
+dialog.shortcuts .shortcut-row > box,
+dialog.shortcuts .shortcut-row .title-box {
+  min-height: 0;
+  padding: 0;
+}
+
+shortcut-label,
+shortcut-label > box {
+  border-spacing: 6px;
+}
+
+shortcut-label .keycap {
+  min-width: 20px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background-color: color-mix(in srgb, currentColor 10%, transparent);
+  box-shadow: inset 0 -2px rgb(0 0 6 / 25%);
+  font-size: 0.9em;
+}
+
+shortcut-label > label:not(.keycap) {
+  opacity: 0.55;
+}
+
