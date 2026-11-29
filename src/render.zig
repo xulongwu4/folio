@@ -17,8 +17,6 @@ pub const Job = struct {
     page: usize,
     /// Device pixels per point.
     px: f64,
-    recolor: bool,
-    night: document.Night,
     /// Lower runs first.
     priority: i32,
     seq: u64,
@@ -65,7 +63,7 @@ pub const Renderer = struct {
 
     /// Queue page i at px device pixels per point. Returns null when the
     /// job could not be queued.
-    pub fn request(self: *Renderer, page: usize, px: f64, recolor: bool, priority: i32, ctx: ?*anyopaque, done: Done) ?*Job {
+    pub fn request(self: *Renderer, page: usize, px: f64, priority: i32, ctx: ?*anyopaque, done: Done) ?*Job {
         if (page >= self.sizes.len) return null;
         const job = gpa.create(Job) catch return null;
         self.seq += 1;
@@ -73,8 +71,6 @@ pub const Renderer = struct {
             .renderer = self,
             .page = page,
             .px = px,
-            .recolor = recolor,
-            .night = .{ .paper = document.night_paper, .ink = document.night_ink },
             .priority = priority,
             .seq = self.seq,
             .ctx = ctx,
@@ -95,7 +91,7 @@ pub const Renderer = struct {
         const doc = self.doc orelse return null;
         const page = c.poppler_document_get_page(doc, @intCast(job.page)) orelse return null;
         defer c.g_object_unref(page);
-        return document.renderPage(page, self.sizes[job.page], job.px, if (job.recolor) job.night else null);
+        return document.renderPage(page, self.sizes[job.page], job.px);
     }
 };
 

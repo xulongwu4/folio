@@ -38,13 +38,9 @@ const unit_scale: f64 = 96.0 / 72.0;
 const Cached = struct {
     texture: ?*c.GdkTexture = null,
     px: f64 = 0,
-    recolor: bool = false,
-    /// Rendered with old night colors; still drawn until replaced.
-    stale: bool = false,
     /// Render in flight, and what was last asked for.
     job: ?*render.Job = null,
     job_px: f64 = 0,
-    job_recolor: bool = false,
     /// The last render failed; not retried with the same parameters.
     failed: bool = false,
 };
@@ -466,10 +462,11 @@ pub const Viewer = struct {
         self.applyState(st);
     }
 
+    /// Night mode is a color transform on the GPU, so pages need no new
+    /// render.
     pub fn setRecolor(self: *Viewer, on: bool) void {
         self.recolor = on;
         c.gtk_widget_queue_draw(self.area);
-        self.scheduleRender();
     }
 
     pub fn setStyle(self: *Viewer, dark: bool, accent: [3]f64) void {
@@ -478,20 +475,11 @@ pub const Viewer = struct {
         c.gtk_widget_queue_draw(self.area);
     }
 
-    /// Apply a new config: redraw, re-render night pages and, when the
-    /// page spacing changed, lay the pages out again.
+    /// Apply a new config: redraw and, when the page spacing changed, lay
+    /// the pages out again.
     pub fn refresh(self: *Viewer, relayout: bool) void {
-        for (self.cache) |*e| {
-            if (e.recolor) e.stale = true;
-            // A night page in flight has the old colors.
-            if (e.job != null and e.job_recolor) {
-                render.cancel(e.job.?);
-                e.job = null;
-            }
-        }
         if (relayout and self.lay != null and self.view_w > 0) self.applyState(self.state());
         c.gtk_widget_queue_draw(self.area);
-        self.scheduleRender();
     }
 
     fn setPaint(self: *const Viewer, cr: *c.cairo_t, p: config.Paint, shade: f64) void {
@@ -957,10 +945,10 @@ pub const Viewer = struct {
     fn needsRender(self: *const Viewer, i: usize) bool {
         const e = self.cache[i];
         const px = self.wantPx(i);
-        const asked = @abs(e.job_px - px) < 1e-6 and e.job_recolor == self.recolor;
+        const asked = @abs(e.job_px - px) < 1e-6;
         if (e.job != null) return !asked;
         if (e.failed and asked) return false;
-        return e.texture == null or e.stale or @abs(e.px - px) > 1e-6 or e.recolor != self.recolor;
+        return e.texture == null or @abs(e.px - px) > 1e-6;
     }
 
     fn scheduleRender(self: *Viewer) void {
@@ -975,22 +963,20 @@ pub const Viewer = struct {
         e.job = null;
         const px = self.wantPx(i);
         e.job_px = px;
-        e.job_recolor = self.recolor;
         e.failed = false;
         const d = self.doc.?;
         if (d.renderer) |r| {
-            e.job = r.request(i, px, self.recolor, priority, self, &onRendered);
+            e.job = r.request(i, px, priority, self, &onRendered);
             if (e.job != null) return;
         }
         // No render thread: render here.
-        const night: ?document.Night = if (self.recolor) .{ .paper = document.night_paper, .ink = document.night_ink } else null;
-        const surf = document.renderPage(d.pages[i], d.sizes[i], px, night);
+        const surf = document.renderPage(d.pages[i], d.sizes[i], px);
         const tex = if (surf) |sf| render.textureOf(sf) else null;
         defer if (tex) |t| c.g_object_unref(t);
-        self.setPage(i, tex, px, self.recolor);
+        self.setPage(i, tex, px);
     }
 
-    fn setPage(self: *Viewer, i: usize, tex: ?*c.GdkTexture, px: f64, recolor: bool) void {
+    fn setPage(self: *Viewer, i: usize, tex: ?*c.GdkTexture, px: f64) void {
         const e = &self.cache[i];
         const t = tex orelse {
             e.failed = true;
@@ -999,8 +985,6 @@ pub const Viewer = struct {
         if (e.texture) |old| c.g_object_unref(old);
         e.texture = @ptrCast(@alignCast(c.g_object_ref(t)));
         e.px = px;
-        e.recolor = recolor;
-        e.stale = false;
         c.gtk_widget_queue_draw(self.area);
     }
 
@@ -1008,7 +992,7 @@ pub const Viewer = struct {
         const self: *Viewer = @ptrCast(@alignCast(ctx));
         if (job.page >= self.cache.len or self.cache[job.page].job != job) return;
         self.cache[job.page].job = null;
-        self.setPage(job.page, tex, job.px, job.recolor);
+        self.setPage(job.page, tex, job.px);
         self.scheduleRender();
     }
 
@@ -1097,7 +1081,12 @@ pub const Viewer = struct {
 
     fn drawPaper(self: *const Viewer, sn: *c.GtkSnapshot, i: usize, box: [4]f64) void {
         const e = self.cache[i];
-        if (e.texture) |tex| return canvas.texture(sn, tex, box[0], box[1], self.scale / e.px, self.dev);
+        if (e.texture) |tex| {
+            if (self.recolor) canvas.pushNight(sn, document.night_paper, document.night_ink);
+            canvas.texture(sn, tex, box[0], box[1], self.scale / e.px, self.dev);
+            if (self.recolor) canvas.popNight(sn);
+            return;
+        }
         const paper: u32 = if (self.recolor) @as(u32, document.night_paper[0]) << 16 | @as(u32, document.night_paper[1]) << 8 | document.night_paper[2] else 0xffffff;
         canvas.fill(sn, canvas.rgba(paper, 1), box[0], box[1], box[2], box[3]);
     }

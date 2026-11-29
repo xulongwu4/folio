@@ -126,6 +126,61 @@ pub fn pushClip(snap: *c.GtkSnapshot, x: f64, y: f64, w: f64, h: f64) void {
     c.gtk_snapshot_push_clip(snap, &r);
 }
 
+/// A GSK color matrix: on unpremultiplied RGBA in 0..1, output channel j
+/// is the sum of input channel i times m[i * 4 + j], plus offset[j].
+pub const ColorMatrix = struct { m: [16]f32, offset: [4]f32 };
+
+/// Night mode as two color matrices, applied in order with the result
+/// of each clamped to 0..1: invert lightness while keeping chroma, then
+/// map white..black to paper..ink. Matches document.recolorPixel.
+pub fn nightMatrices(paper: [3]u8, ink: [3]u8) [2]ColorMatrix {
+    const luma = [3]f32{ 77.0 / 256.0, 150.0 / 256.0, 29.0 / 256.0 };
+    var invert: ColorMatrix = .{ .m = @splat(0), .offset = .{ 1, 1, 1, 0 } };
+    for (0..3) |i| for (0..3) |j| {
+        invert.m[i * 4 + j] = @as(f32, if (i == j) 1 else 0) - 2 * luma[i];
+    };
+    invert.m[15] = 1;
+    var map: ColorMatrix = .{ .m = @splat(0), .offset = @splat(0) };
+    for (0..3) |k| {
+        const p: f32 = @as(f32, @floatFromInt(paper[k])) / 255;
+        const q: f32 = @as(f32, @floatFromInt(ink[k])) / 255;
+        map.m[k * 5] = q - p;
+        map.offset[k] = p;
+    }
+    map.m[15] = 1;
+    return .{ invert, map };
+}
+
+// graphene's matrix and vector hold SIMD fields that translate-c cannot
+// put in extern structs, so these are declared here with the same size
+// and alignment.
+const Matrix = extern struct { v: [16]f32 align(16) };
+const Vec4 = extern struct { v: [4]f32 align(16) };
+extern fn graphene_matrix_init_from_float(m: *Matrix, v: *const [16]f32) *Matrix;
+extern fn graphene_vec4_init(v: *Vec4, x: f32, y: f32, z: f32, w: f32) *Vec4;
+extern fn gtk_snapshot_push_color_matrix(snap: *c.GtkSnapshot, m: *const Matrix, offset: *const Vec4) void;
+
+fn pushMatrix(snap: *c.GtkSnapshot, cm: ColorMatrix) void {
+    var m: Matrix = undefined;
+    _ = graphene_matrix_init_from_float(&m, &cm.m);
+    var v: Vec4 = undefined;
+    _ = graphene_vec4_init(&v, cm.offset[0], cm.offset[1], cm.offset[2], cm.offset[3]);
+    gtk_snapshot_push_color_matrix(snap, &m, &v);
+}
+
+/// Draw what follows in night colors, until popNight.
+pub fn pushNight(snap: *c.GtkSnapshot, paper: [3]u8, ink: [3]u8) void {
+    const ms = nightMatrices(paper, ink);
+    // The node pushed first applies last.
+    pushMatrix(snap, ms[1]);
+    pushMatrix(snap, ms[0]);
+}
+
+pub fn popNight(snap: *c.GtkSnapshot) void {
+    c.gtk_snapshot_pop(snap);
+    c.gtk_snapshot_pop(snap);
+}
+
 /// Draw a texture at (x, y), scaled by k logical pixels per texture pixel.
 /// Unscaled textures keep their pixels exact.
 pub fn texture(snap: *c.GtkSnapshot, tex: *c.GdkTexture, x: f64, y: f64, k: f64, dev: f64) void {
@@ -182,4 +237,31 @@ test "rectangles" {
     b.add(1, 2, 3, 4);
     b.add(0, 5, -1, 3);
     try std.testing.expectEqual(@as(?[4]f64, .{ -2, 1, 6, 5 }), b.get(1));
+}
+
+test "night matrices match the night pixel map" {
+    const document = @import("document.zig");
+    const paper = [3]u8{ 0x24, 0x24, 0x29 };
+    const ink = [3]u8{ 0xdc, 0xdc, 0xe2 };
+    const ms = nightMatrices(paper, ink);
+    const pixels = [_]u32{ 0xffffffff, 0xff000000, 0xff808080, 0xffff0000, 0xff00ff00, 0xff0000ff, 0xff3584e4, 0xffffe066, 0xff1e1e1e };
+    for (pixels) |px| {
+        var v = [4]f32{ 0, 0, 0, 1 };
+        for (0..3) |k| v[k] = @as(f32, @floatFromInt((px >> @intCast(16 - 8 * k)) & 0xff)) / 255;
+        for (ms) |cm| {
+            var out: [4]f32 = undefined;
+            for (0..4) |j| {
+                var sum = cm.offset[j];
+                for (0..4) |i| sum += v[i] * cm.m[i * 4 + j];
+                out[j] = std.math.clamp(sum, 0, 1);
+            }
+            v = out;
+        }
+        const want = document.recolorWith(px, paper, ink);
+        for (0..3) |k| {
+            const got: i32 = @intFromFloat(@round(v[k] * 255));
+            const exp: i32 = @intCast((want >> @intCast(16 - 8 * k)) & 0xff);
+            try std.testing.expect(@abs(got - exp) <= 2);
+        }
+    }
 }

@@ -18,6 +18,8 @@ A keyboard-driven PDF reader written in Zig, on GTK4, libadwaita and Poppler.
 - Tabs, and vim-style split panes inside each tab. See [Tabs and panes](#tabs-and-panes).
 - Annotations: highlight, underline, strike out, sticky notes, text boxes and freehand ink, in six colors, with undo and redo. See [Annotations](#annotations).
 - Night mode that recolors pages to light ink on dark paper and keeps images readable.
+  The recoloring is a GPU color transform, so it switches on at once without
+  rendering pages again.
 - Remembers page, scroll offset, zoom and fit for each file. Remembers night mode globally.
 - A config file for colors, night-mode paper, view and annotation defaults and key bindings, applied live. See [Configuration](#configuration).
 - Follows the system light/dark style and accent color. Supports drag-and-drop and opening files with a file dialog.

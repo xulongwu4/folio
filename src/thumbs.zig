@@ -30,13 +30,9 @@ pub const Listener = struct {
 const Cached = struct {
     texture: ?*c.GdkTexture = null,
     px: f64 = 0,
-    recolor: bool = false,
-    /// Rendered with old night colors; still drawn until replaced.
-    stale: bool = false,
     /// Render in flight, and what was last asked for.
     job: ?*render.Job = null,
     job_px: f64 = 0,
-    job_recolor: bool = false,
     failed: bool = false,
 };
 
@@ -160,7 +156,6 @@ pub const Thumbs = struct {
     pub fn setRecolor(self: *Thumbs, on: bool) void {
         if (self.recolor == on) return;
         self.recolor = on;
-        self.scheduleRender();
         c.gtk_widget_queue_draw(self.area);
     }
 
@@ -170,17 +165,8 @@ pub const Thumbs = struct {
         c.gtk_widget_queue_draw(self.area);
     }
 
-    /// Render again, after the night colors changed.
+    /// Redraw, after the night colors changed.
     pub fn refresh(self: *Thumbs) void {
-        var it = self.cache.valueIterator();
-        while (it.next()) |e| {
-            if (e.recolor) e.stale = true;
-            if (e.job != null and e.job_recolor) {
-                render.cancel(e.job.?);
-                e.job = null;
-            }
-        }
-        self.scheduleRender();
         c.gtk_widget_queue_draw(self.area);
     }
 
@@ -497,10 +483,10 @@ pub const Thumbs = struct {
     fn needsRender(self: *const Thumbs, i: usize) bool {
         const e = self.cache.get(i) orelse return true;
         const want = self.wantPx(i);
-        const asked = @abs(e.job_px - want) <= want * 0.12 and e.job_recolor == self.recolor;
+        const asked = @abs(e.job_px - want) <= want * 0.12;
         if (e.job != null) return !asked;
         if (e.failed and asked) return false;
-        return e.texture == null or e.stale or e.recolor != self.recolor or @abs(e.px - want) > want * 0.12;
+        return e.texture == null or @abs(e.px - want) > want * 0.12;
     }
 
     fn scheduleRender(self: *Thumbs) void {
@@ -518,21 +504,19 @@ pub const Thumbs = struct {
         e.job = null;
         const px = self.wantPx(i);
         e.job_px = px;
-        e.job_recolor = self.recolor;
         e.failed = false;
         const d = self.doc.?;
         if (d.renderer) |r| {
-            e.job = r.request(i, px, self.recolor, priority, self, &onRendered);
+            e.job = r.request(i, px, priority, self, &onRendered);
             if (e.job != null) return;
         }
-        const night: ?document.Night = if (self.recolor) .{ .paper = document.night_paper, .ink = document.night_ink } else null;
-        const surf = document.renderPage(d.pages[i], d.sizes[i], px, night);
+        const surf = document.renderPage(d.pages[i], d.sizes[i], px);
         const tex = if (surf) |sf| render.textureOf(sf) else null;
         defer if (tex) |t| c.g_object_unref(t);
-        self.setPage(i, tex, px, self.recolor);
+        self.setPage(i, tex, px);
     }
 
-    fn setPage(self: *Thumbs, i: usize, tex: ?*c.GdkTexture, px: f64, recolor: bool) void {
+    fn setPage(self: *Thumbs, i: usize, tex: ?*c.GdkTexture, px: f64) void {
         const e = self.cache.getPtr(i) orelse return;
         const t = tex orelse {
             e.failed = true;
@@ -541,8 +525,6 @@ pub const Thumbs = struct {
         if (e.texture) |old| c.g_object_unref(old);
         e.texture = @ptrCast(@alignCast(c.g_object_ref(t)));
         e.px = px;
-        e.recolor = recolor;
-        e.stale = false;
         c.gtk_widget_queue_draw(self.area);
     }
 
@@ -551,7 +533,7 @@ pub const Thumbs = struct {
         const e = self.cache.getPtr(job.page) orelse return;
         if (e.job != job) return;
         e.job = null;
-        self.setPage(job.page, tex, job.px, job.recolor);
+        self.setPage(job.page, tex, job.px);
     }
 
     fn release(e: *Cached) void {
@@ -652,7 +634,9 @@ pub const Thumbs = struct {
             if (marks) c.gtk_snapshot_push_blend(sn, c.GSK_BLEND_MODE_MULTIPLY);
             const e = self.cache.get(i) orelse Cached{};
             if (e.texture) |tex| {
+                if (self.recolor) canvas.pushNight(sn, document.night_paper, document.night_ink);
                 canvas.texture(sn, tex, x, y, pr[4] / e.px, d);
+                if (self.recolor) canvas.popNight(sn);
             } else {
                 const np = document.night_paper;
                 const paper: u32 = if (self.recolor) @as(u32, np[0]) << 16 | @as(u32, np[1]) << 8 | np[2] else 0xffffff;
