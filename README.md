@@ -91,6 +91,13 @@ write them into it with Ctrl-s or :write. The subtitle shows "Edited"
 while there are annotations that are not in the PDF yet. When you open a
 PDF that already has annotations of these types, Folio imports them.
 
+The sidecar file is named after the SHA-256 of the PDF's contents, so the
+annotations follow the PDF when you move, rename or copy it. Copies with
+the same contents share one set of annotations. Saving into the PDF changes
+its contents, and Folio renames the sidecar to match. If another program
+changes the PDF while it has unsaved annotations, Folio finds them by the
+file's path, shows a notice and keeps them.
+
 Select text with the keyboard:
 
 1. Press v. Labels appear on the words on screen.
