@@ -123,3 +123,11 @@ button.swatch:hover {
 .side-pane {
   box-shadow: 1px 0 3px alpha(black, 0.35), 4px 0 14px alpha(black, 0.45);
 }
+
+/* The tab bar as the title of the header bar. */
+tabbar.header-tabs > revealer > box {
+  background: none;
+  box-shadow: none;
+  border: none;
+  padding: 0;
+}

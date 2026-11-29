@@ -29,6 +29,8 @@ var readers: std.ArrayList(*Reader) = .empty;
 var panes: std.ArrayList(*Pane) = .empty;
 /// Increases on each pane activation; orders panes by recent use.
 var focus_clock: u64 = 0;
+/// Where the tab bar goes; set from the config and by :tabsheader.
+var tabs_header: commands.TabsHeader = .never;
 
 pub fn run(argc: c_int, argv: [*c][*c]u8) u8 {
     session = Session.load();
@@ -148,6 +150,10 @@ fn applyConfig(old: config.Config, initial: bool) void {
         }
     }
     for (readers.items) |r| r.thumbs.refresh();
+    if (initial or old.tabs_in_header != cur.tabs_in_header) {
+        tabs_header = cur.tabs_in_header;
+        for (readers.items) |r| r.syncTabBar();
+    }
 }
 
 /// Colors of the swatch buttons, between the highlight and the ink
@@ -1639,7 +1645,11 @@ const Reader = struct {
     toasts: *c.AdwToastOverlay,
     split: *c.AdwOverlaySplitView,
     toolbar: *c.AdwToolbarView,
+    header: *c.GtkWidget,
     title: *c.AdwWindowTitle,
+    tab_bar: *c.AdwTabBar,
+    /// The tab bar is the title widget of the header bar.
+    tabs_in_header: bool = false,
     recolor_btn: *c.GtkToggleButton,
     draw_btn: *c.GtkToggleButton,
     tab_view: *c.AdwTabView,
@@ -1742,6 +1752,8 @@ const Reader = struct {
         c.adw_overlay_split_view_set_max_sidebar_width(split, 340);
         // Header bar.
         const title: *c.AdwWindowTitle = @ptrCast(c.adw_window_title_new("Folio", ""));
+        // Kept while the tab bar takes its place.
+        _ = c.g_object_ref(title);
         const header = c.adw_header_bar_new();
         c.adw_header_bar_set_title_widget(@ptrCast(@alignCast(header)), @ptrCast(@alignCast(title)));
 
@@ -1850,7 +1862,9 @@ const Reader = struct {
             .toasts = toasts,
             .split = split,
             .toolbar = toolbar,
+            .header = header,
             .title = title,
+            .tab_bar = tab_bar,
             .recolor_btn = @ptrCast(@alignCast(recolor_btn)),
             .draw_btn = @ptrCast(@alignCast(draw_btn)),
             .tab_view = tab_view,
@@ -1883,6 +1897,7 @@ const Reader = struct {
         gtk.connect(tab_view, "page-detached", &onPageDetached, self);
         gtk.connect(tab_view, "create-window", &onCreateWindow, self);
         gtk.connect(tab_view, "notify::selected-page", &onSelectedPage, self);
+        gtk.connect(tab_view, "notify::n-pages", &onNPages, self);
         gtk.connect(win, "close-request", &onCloseRequest, self);
         gtk.connect(win, "destroy", &onDestroy, self);
 
@@ -2488,6 +2503,42 @@ const Reader = struct {
         if (book.store.dirty) len += (std.fmt.bufPrint(buf[len..], "  \u{00b7}  Edited", .{}) catch @as([]u8, buf[0..0])).len;
         buf[@min(len, buf.len - 1)] = 0;
         c.adw_window_title_set_subtitle(self.title, &buf);
+        // The tab's tooltip carries the status when the tabs replace the title.
+        if (p.tab) |t| {
+            const esc = c.g_markup_escape_text(book.title, -1);
+            defer c.g_free(esc);
+            var tip: [640]u8 = undefined;
+            c.adw_tab_page_set_tooltip(t, gtk.printZ(&tip, "{s}\n{s}", .{ gtk.cstr(esc), buf[0..@min(len, buf.len - 1)] }));
+        }
+    }
+
+    /// Move the tab bar into the header bar, in place of the title, when
+    /// tabs_header is auto and there are two or more tabs; else below it.
+    fn syncTabBar(self: *Reader) void {
+        const want = tabs_header == .auto and c.adw_tab_view_get_n_pages(self.tab_view) >= 2;
+        if (want == self.tabs_in_header) return;
+        self.tabs_in_header = want;
+        const bar: *c.GtkWidget = @ptrCast(@alignCast(self.tab_bar));
+        const header: *c.AdwHeaderBar = @ptrCast(@alignCast(self.header));
+        _ = c.g_object_ref(bar);
+        defer c.g_object_unref(bar);
+        if (want) {
+            c.adw_toolbar_view_remove(self.toolbar, bar);
+            c.adw_tab_bar_set_autohide(self.tab_bar, 0);
+            gtk.addClass(bar, "header-tabs");
+            c.gtk_widget_set_hexpand(bar, 1);
+            c.adw_header_bar_set_title_widget(header, bar);
+        } else {
+            c.adw_header_bar_set_title_widget(header, @ptrCast(@alignCast(self.title)));
+            c.gtk_widget_remove_css_class(bar, "header-tabs");
+            c.gtk_widget_set_hexpand(bar, 0);
+            c.adw_tab_bar_set_autohide(self.tab_bar, 1);
+            c.adw_toolbar_view_add_top_bar(self.toolbar, bar);
+        }
+    }
+
+    fn onNPages(_: ?*anyopaque, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
+        from(data).syncTabBar();
     }
 
     fn syncDrawBtn(self: *Reader) void {
@@ -2677,6 +2728,11 @@ const Reader = struct {
             .annotations => self.toggleSidebar("annotations"),
             .pages => self.toggleSidebar("pages"),
             .overview => pane.toggleOverview(),
+            .tabsheader => |m| {
+                tabs_header = m orelse if (tabs_header == .auto) .never else .auto;
+                for (readers.items) |r| r.syncTabBar();
+                self.toast("Tabs in the header: {s}", .{@tagName(tabs_header)});
+            },
             .color => |i| if (v.selectedAnnot()) |id| pane.recolorAnnot(id, i) else v.setColor(i),
             .font => |arg| pane.fontCommand(arg),
             .draw => v.setDrawMode(v.mode != .draw),
@@ -2975,6 +3031,7 @@ const Reader = struct {
             i += 1;
         }
         c.g_object_unref(self.tab_view);
+        c.g_object_unref(self.title);
         self.thumbs.destroy();
         self.annot_ids.deinit(gpa);
         if (std.mem.indexOfScalar(*Reader, readers.items, self)) |idx| _ = readers.swapRemove(idx);

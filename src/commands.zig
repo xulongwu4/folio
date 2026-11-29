@@ -4,6 +4,10 @@ const annotations = @import("annotations.zig");
 
 pub const Theme = enum { system, light, dark };
 
+/// Where the tab bar goes: under the header bar, or in it when there are
+/// two or more tabs.
+pub const TabsHeader = enum { never, auto };
+
 pub const ConfigAction = enum { edit, reload };
 
 pub const Command = union(enum) {
@@ -34,6 +38,9 @@ pub const Command = union(enum) {
     /// Font family for text boxes; null shows the current one.
     font: ?[]const u8,
     draw,
+    /// Put the tab bar in the header bar when there are two or more tabs;
+    /// null toggles.
+    tabsheader: ?TabsHeader,
     /// Open a new tab with the file at the path, or an empty tab.
     tabnew: ?[]const u8,
     /// Split the pane one above the other; the new pane shows the path or the same document.
@@ -77,6 +84,7 @@ pub const specs = [_]Spec{
     .{ .name = "font", .usage = "font [family|system|sans|serif|monospace]" },
     .{ .name = "draw", .usage = "draw" },
     .{ .name = "tabnew", .usage = "tabnew [path]" },
+    .{ .name = "tabsheader", .usage = "tabsheader [auto|never]" },
     .{ .name = "tabclose", .usage = "tabclose" },
     .{ .name = "split", .usage = "split [path]" },
     .{ .name = "vsplit", .usage = "vsplit [path]" },
@@ -163,6 +171,10 @@ pub fn parse(line: []const u8) Command {
     if (eql(u8, name, "color")) return .{ .color = @intCast(annotations.colorIndex(arg) orelse return usage) };
     if (eql(u8, name, "font")) return .{ .font = if (arg.len > 0) arg else null };
     if (eql(u8, name, "draw")) return .draw;
+    if (eql(u8, name, "tabsheader")) {
+        if (arg.len == 0) return .{ .tabsheader = null };
+        return .{ .tabsheader = std.meta.stringToEnum(TabsHeader, arg) orelse return usage };
+    }
     const path: ?[]const u8 = if (arg.len > 0) arg else null;
     if (eql(u8, name, "tabnew")) return .{ .tabnew = path };
     if (eql(u8, name, "split")) return .{ .split = path };
@@ -256,6 +268,9 @@ test "annotation commands" {
     try std.testing.expectEqual(Command.annotations, parse("ann"));
     try std.testing.expectEqual(Command.draw, parse("dr"));
     try std.testing.expectEqual(Command.pages, parse("pages"));
+    try std.testing.expectEqual(Command{ .tabsheader = null }, parse("tabsheader"));
+    try std.testing.expectEqual(Command{ .tabsheader = .auto }, parse("tabsh auto"));
+    try std.testing.expectEqual(Command{ .usage = "tabsheader [auto|never]" }, parse("tabsheader sometimes"));
     try std.testing.expectEqual(Command.overview, parse("ov"));
     try std.testing.expectEqualStrings("Google Sans Text", parse("font Google Sans Text").font.?);
     try std.testing.expectEqual(@as(?[]const u8, null), parse("fo").font);

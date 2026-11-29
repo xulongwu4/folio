@@ -118,6 +118,11 @@ The sidebar, header and command bar follow the active pane, which has an
 accent outline when the tab is split. Running folio with a file while a
 window is open adds a tab to that window. You can drag tabs between windows.
 
+To save a row, put the tabs in the header bar in place of the window title
+when there are two or more tabs: set `tabs-in-header = auto` in the
+`[view]` section of the config, or toggle it with `:tabsheader`. The page
+pill and the tab's tooltip then show the page, zoom and search status.
+
 ## Annotations
 
 Folio supports highlights, underlines, strike-outs, sticky notes, text boxes
@@ -216,7 +221,7 @@ line number, and the rest of the file still applies.
 
 | Section | Settings |
 | --- | --- |
-| `[view]` | theme, fit, zoom, smooth scrolling, scroll and zoom steps, page gap and margin, hint characters, overview thumbnail size |
+| `[view]` | theme, fit, zoom, smooth scrolling, scroll and zoom steps, page gap and margin, hint characters, overview thumbnail size, tabs in the header bar |
 | `[colors]` | page background (light and dark), search matches, the current match, the selection, hints |
 | `[night]` | night mode at start (remember, on, off), paper and ink colors, highlight opacity |
 | `[annotations]` | the six palette colors, the default color, highlight opacity |
@@ -250,6 +255,7 @@ Type ":" and then a command. Unique prefixes work, and Tab completes.
     :recolor          :theme system|light|dark      :fullscreen
     :help             :quit            :quitall
     :tabnew [path]    :tabclose        :split [path]    :vsplit [path]
+    :tabsheader [auto|never]
     :close            :only
     :write [path]     :annotations     :color yellow|green|blue|pink|orange|purple
     :pages            :overview

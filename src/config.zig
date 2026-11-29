@@ -38,6 +38,8 @@ pub const Config = struct {
     page_gap: f64 = 18,
     /// Width of the overview thumbnails, in pixels.
     thumbnail_size: f64 = 180,
+    /// Put the tab bar in the header bar when there are two or more tabs.
+    tabs_in_header: commands.TabsHeader = .never,
     margin: f64 = 28,
     hint_chars: []const u8 = "sadfjklewcmpgh",
 
@@ -237,6 +239,7 @@ fn view(p: *Parser, key: []const u8, val: []const u8) void {
     if (eql(key, "page-gap")) return setNum(p, key, val, &cfg.page_gap, 0, 400);
     if (eql(key, "margin")) return setNum(p, key, val, &cfg.margin, 0, 400);
     if (eql(key, "thumbnail-size")) return setNum(p, key, val, &cfg.thumbnail_size, 60, 600);
+    if (eql(key, "tabs-in-header")) return setEnum(commands.TabsHeader, p, key, val, &cfg.tabs_in_header);
     if (eql(key, "hint-chars")) {
         const t = trim(val);
         if (t.len < 2) return p.warn("{s}: give at least 2 characters", .{key});
@@ -540,6 +543,8 @@ fn writeTemplate(w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.print("# page-gap = {d}\n# margin = {d}\n", .{ d.page_gap, d.margin });
     try w.writeAll("# Width of the page thumbnails in the overview (O), in pixels.\n");
     try w.print("# thumbnail-size = {d}\n", .{d.thumbnail_size});
+    try w.writeAll("# With auto, the tabs take the place of the window title when there\n# are two or more tabs (never keeps them in a bar below the header).\n");
+    try w.print("# tabs-in-header = {s}\n", .{@tagName(d.tabs_in_header)});
     try w.writeAll("# Characters used for the word labels of v, c and T.\n");
     try w.print("# hint-chars = {s}\n", .{d.hint_chars});
 
