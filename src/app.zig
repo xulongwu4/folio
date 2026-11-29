@@ -1650,6 +1650,14 @@ const Reader = struct {
     tab_bar: *c.AdwTabBar,
     /// The tab bar is the title widget of the header bar.
     tabs_in_header: bool = false,
+    /// Title widget while the tabs are in the header bar: window controls,
+    /// header buttons and the tab bar in one row, so the tabs fill the
+    /// space between the buttons instead of being centered.
+    header_box: *c.GtkBox,
+    /// Header buttons packed at the start, left to right.
+    start_btns: [3]*c.GtkWidget,
+    /// Header buttons packed at the end, in packing order (right to left).
+    end_btns: [4]*c.GtkWidget,
     recolor_btn: *c.GtkToggleButton,
     draw_btn: *c.GtkToggleButton,
     tab_view: *c.AdwTabView,
@@ -1818,6 +1826,14 @@ const Reader = struct {
         const tab_bar: *c.AdwTabBar = @ptrCast(c.adw_tab_bar_new());
         c.adw_tab_bar_set_view(tab_bar, tab_view);
         c.adw_tab_bar_set_autohide(tab_bar, 1);
+        const header_box: *c.GtkBox = @ptrCast(@alignCast(c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 6)));
+        _ = c.g_object_ref_sink(header_box);
+        c.gtk_widget_set_hexpand(@ptrCast(header_box), 1);
+        for ([2]c.GtkPackType{ c.GTK_PACK_START, c.GTK_PACK_END }) |side| {
+            const ctl = c.gtk_window_controls_new(side);
+            _ = c.g_object_bind_property(ctl, "empty", ctl, "visible", c.G_BINDING_SYNC_CREATE | c.G_BINDING_INVERT_BOOLEAN);
+            c.gtk_box_append(header_box, ctl);
+        }
         const overlay = c.gtk_overlay_new();
         c.gtk_overlay_set_child(@ptrCast(@alignCast(overlay)), @ptrCast(@alignCast(tab_view)));
 
@@ -1865,6 +1881,9 @@ const Reader = struct {
             .header = header,
             .title = title,
             .tab_bar = tab_bar,
+            .header_box = header_box,
+            .start_btns = .{ side_btn, open_btn, tab_btn },
+            .end_btns = .{ menu_btn, recolor_btn, search_btn, draw_btn },
             .recolor_btn = @ptrCast(@alignCast(recolor_btn)),
             .draw_btn = @ptrCast(@alignCast(draw_btn)),
             .tab_view = tab_view,
@@ -2520,16 +2539,46 @@ const Reader = struct {
         self.tabs_in_header = want;
         const bar: *c.GtkWidget = @ptrCast(@alignCast(self.tab_bar));
         const header: *c.AdwHeaderBar = @ptrCast(@alignCast(self.header));
-        _ = c.g_object_ref(bar);
-        defer c.g_object_unref(bar);
+        const box = self.header_box;
+        const n_end = self.end_btns.len;
+        for (self.start_btns ++ self.end_btns ++ [1]*c.GtkWidget{bar}) |w| _ = c.g_object_ref(w);
+        defer for (self.start_btns ++ self.end_btns ++ [1]*c.GtkWidget{bar}) |w| c.g_object_unref(w);
         if (want) {
             c.adw_toolbar_view_remove(self.toolbar, bar);
+            // After the start window controls: start buttons, tabs, end buttons.
+            var prev = c.gtk_widget_get_first_child(@ptrCast(box));
+            for (self.start_btns) |w| {
+                c.adw_header_bar_remove(header, w);
+                c.gtk_box_insert_child_after(box, w, prev);
+                prev = w;
+            }
+            c.gtk_box_insert_child_after(box, bar, prev);
+            prev = bar;
+            for (0..n_end) |i| {
+                const w = self.end_btns[n_end - 1 - i];
+                c.adw_header_bar_remove(header, w);
+                c.gtk_box_insert_child_after(box, w, prev);
+                prev = w;
+            }
             c.adw_tab_bar_set_autohide(self.tab_bar, 0);
             gtk.addClass(bar, "header-tabs");
             c.gtk_widget_set_hexpand(bar, 1);
-            c.adw_header_bar_set_title_widget(header, bar);
+            c.adw_header_bar_set_show_start_title_buttons(header, 0);
+            c.adw_header_bar_set_show_end_title_buttons(header, 0);
+            c.adw_header_bar_set_title_widget(header, @ptrCast(box));
         } else {
             c.adw_header_bar_set_title_widget(header, @ptrCast(@alignCast(self.title)));
+            c.adw_header_bar_set_show_start_title_buttons(header, 1);
+            c.adw_header_bar_set_show_end_title_buttons(header, 1);
+            for (self.start_btns) |w| {
+                c.gtk_box_remove(box, w);
+                c.adw_header_bar_pack_start(header, w);
+            }
+            for (self.end_btns) |w| {
+                c.gtk_box_remove(box, w);
+                c.adw_header_bar_pack_end(header, w);
+            }
+            c.gtk_box_remove(box, bar);
             c.gtk_widget_remove_css_class(bar, "header-tabs");
             c.gtk_widget_set_hexpand(bar, 0);
             c.adw_tab_bar_set_autohide(self.tab_bar, 1);
@@ -3032,6 +3081,7 @@ const Reader = struct {
         }
         c.g_object_unref(self.tab_view);
         c.g_object_unref(self.title);
+        c.g_object_unref(self.header_box);
         self.thumbs.destroy();
         self.annot_ids.deinit(gpa);
         if (std.mem.indexOfScalar(*Reader, readers.items, self)) |idx| _ = readers.swapRemove(idx);
