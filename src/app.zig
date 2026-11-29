@@ -1714,9 +1714,7 @@ const Reader = struct {
         errdefer thumbs.destroy();
         _ = c.adw_view_stack_add_titled_with_icon(side_stack, thumbs.area, "pages", "Pages", "view-grid-symbolic");
         _ = c.adw_view_stack_add_titled_with_icon(side_stack, @ptrCast(@alignCast(annot_stack)), "annotations", "Annotations", "document-edit-symbolic");
-        const switcher = c.adw_view_switcher_new();
-        c.adw_view_switcher_set_stack(@ptrCast(@alignCast(switcher)), side_stack);
-        c.adw_view_switcher_set_policy(@ptrCast(@alignCast(switcher)), c.ADW_VIEW_SWITCHER_POLICY_NARROW);
+        const switcher = sideSwitcher(side_stack);
         const side_view = c.adw_toolbar_view_new();
         const side_header = c.adw_header_bar_new();
         c.adw_header_bar_set_title_widget(@ptrCast(@alignCast(side_header)), switcher);
@@ -3044,6 +3042,55 @@ fn bounds(w: *c.GtkWidget, ancestor: *c.GtkWidget) ?[4]f32 {
 fn colorName(color: u32) []const u8 {
     for (annotations.palette) |col| if (col.dark == color or col.strong == color or col.light == color) return col.name;
     return if (color == annotations.text_black) "black" else "custom";
+}
+
+const side_pages = [_]struct { name: [*:0]const u8, icon: [*:0]const u8, tip: [*:0]const u8 }{
+    .{ .name = "contents", .icon = "view-list-bullet-symbolic", .tip = "Contents (t)" },
+    .{ .name = "pages", .icon = "view-grid-symbolic", .tip = "Pages (P)" },
+    .{ .name = "annotations", .icon = "document-edit-symbolic", .tip = "Annotations (A)" },
+};
+
+/// Icon buttons that switch the sidebar pages. They are ordinary header
+/// bar buttons, so they line up with the buttons of the main header.
+fn sideSwitcher(stack: *c.AdwViewStack) *c.GtkWidget {
+    const box = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk.addClass(box, "linked");
+    var first: ?*c.GtkToggleButton = null;
+    for (side_pages) |pg| {
+        const b: *c.GtkToggleButton = @ptrCast(@alignCast(c.gtk_toggle_button_new()));
+        c.gtk_button_set_icon_name(@ptrCast(b), pg.icon);
+        c.gtk_widget_set_tooltip_text(@ptrCast(@alignCast(b)), pg.tip);
+        c.gtk_widget_set_focus_on_click(@ptrCast(@alignCast(b)), 0);
+        c.g_object_set_data(@ptrCast(b), "folio-page", @ptrCast(@constCast(pg.name)));
+        if (first) |leader| c.gtk_toggle_button_set_group(b, leader) else first = b;
+        gtk.connect(b, "toggled", &onSideToggled, stack);
+        c.gtk_box_append(@ptrCast(@alignCast(box)), @ptrCast(@alignCast(b)));
+    }
+    gtk.connect(stack, "notify::visible-child-name", &onSidePageChanged, box);
+    syncSideSwitcher(stack, box);
+    return box;
+}
+
+fn syncSideSwitcher(stack: *c.AdwViewStack, box: *c.GtkWidget) void {
+    const current = c.adw_view_stack_get_visible_child_name(stack) orelse return;
+    var child = c.gtk_widget_get_first_child(box);
+    while (child) |w| : (child = c.gtk_widget_get_next_sibling(w)) {
+        const name: [*:0]const u8 = @ptrCast(c.g_object_get_data(@ptrCast(w), "folio-page") orelse continue);
+        if (std.mem.orderZ(u8, name, @ptrCast(current)) == .eq) c.gtk_toggle_button_set_active(@ptrCast(@alignCast(w)), 1);
+    }
+}
+
+fn onSideToggled(b: ?*c.GtkToggleButton, data: ?*anyopaque) callconv(.c) void {
+    if (c.gtk_toggle_button_get_active(b) == 0) return;
+    const stack: *c.AdwViewStack = @ptrCast(@alignCast(data));
+    const name: [*:0]const u8 = @ptrCast(c.g_object_get_data(@ptrCast(b), "folio-page") orelse return);
+    const current = c.adw_view_stack_get_visible_child_name(stack);
+    if (current != null and std.mem.orderZ(u8, name, @ptrCast(current)) == .eq) return;
+    c.adw_view_stack_set_visible_child_name(stack, name);
+}
+
+fn onSidePageChanged(stack: ?*c.AdwViewStack, _: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
+    syncSideSwitcher(stack.?, @ptrCast(@alignCast(data)));
 }
 
 fn makePopover(parent: *c.GtkWidget, child: anytype, autohide: bool) *c.GtkPopover {
