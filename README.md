@@ -169,7 +169,7 @@ appears next to the selection.
 
 Click an annotation to select it. In the note editor, Ctrl-Enter saves and Esc cancels.
 
-An annotation with a note has a small dot at its corner. Rest the pointer
+An annotation with a note has a dark flag on its top-right corner. Rest the pointer
 on it to read the note in a tooltip. Clicking it shows the note above its
 color and edit buttons.
 

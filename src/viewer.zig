@@ -1994,15 +1994,41 @@ pub fn drawAnnot(cr: *c.cairo_t, a: annotations.Annot, left: f64, top: f64, s: f
         .line, .arrow, .rect, .ellipse => drawShape(cr, a, left, top, s),
         .freetext => freetext.draw(cr, a, left, top, s, night),
     }
-    if (a.contents.len > 0 and a.kind != .note and a.kind != .freetext) {
-        const b = a.bounds();
-        c.cairo_arc(cr, left + b.x2 * s + 2, top + b.y1 * s - 1, 4, 0, 2 * std.math.pi);
-        setRgb(cr, a.color, 1);
-        c.cairo_fill_preserve(cr);
-        c.cairo_set_source_rgba(cr, 1, 1, 1, 0.9);
-        c.cairo_set_line_width(cr, 1.5);
-        c.cairo_stroke(cr);
-    }
+    if (a.contents.len > 0 and a.kind != .note and a.kind != .freetext) drawNoteFlag(cr, a, left, top, s);
+}
+
+/// The flag on the top-right corner of an annotation that has a note: a
+/// corner tab in the dark shade of the annotation's color, sticking out
+/// of the corner so it shows against light highlights.
+fn drawNoteFlag(cr: *c.cairo_t, a: annotations.Annot, left: f64, top: f64, s: f64) void {
+    // Markup ends on its last rectangle; drawings use their extent.
+    const r = if (a.kind.drawing() or a.rects.len == 0) a.extent() else a.rects[a.rects.len - 1];
+    const x = left + r.x2 * s;
+    const y = top + r.y1 * s;
+    const f = std.math.clamp((r.y2 - r.y1) * s, 12, 22);
+    const out = f * 0.3;
+    var color = a.color;
+    for (annotations.palette) |p| if (p.light == a.color or p.strong == a.color) {
+        color = p.dark;
+        break;
+    };
+    c.cairo_new_path(cr);
+    c.cairo_move_to(cr, x - f + out, y - out);
+    c.cairo_line_to(cr, x + out, y - out);
+    c.cairo_line_to(cr, x + out, y + f - out);
+    c.cairo_close_path(cr);
+    // A soft shadow, then the tab with a light rim for dark pages.
+    c.cairo_save(cr);
+    c.cairo_translate(cr, 0, 1);
+    c.cairo_set_source_rgba(cr, 0, 0, 0, 0.25);
+    c.cairo_fill_preserve(cr);
+    c.cairo_restore(cr);
+    setRgb(cr, color, 1);
+    c.cairo_fill_preserve(cr);
+    c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
+    c.cairo_set_line_width(cr, 1);
+    c.cairo_set_source_rgba(cr, 1, 1, 1, 0.7);
+    c.cairo_stroke(cr);
 }
 
 /// Freehand strokes, painted at alpha as one layer so overlaps do not
