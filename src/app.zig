@@ -150,7 +150,8 @@ fn applyConfig(old: config.Config, initial: bool) void {
     for (readers.items) |r| r.thumbs.refresh();
 }
 
-/// Colors of the swatch buttons: between the highlight and the ink color.
+/// Colors of the swatch buttons, between the highlight and the ink
+/// color, and the sidebar background, which matches the page view.
 fn updateSwatchCss() void {
     const provider = swatch_css orelse return;
     var buf: [1024]u8 = undefined;
@@ -165,6 +166,8 @@ fn updateSwatchCss() void {
         }
         w.print("button.swatch-{d} {{ background: #{x:0>6}; }}\n", .{ i, mixed }) catch {};
     }
+    const bg = if (uiStyle().dark) config.current.background_dark else config.current.background_light;
+    w.print(".side-content {{ background-color: #{x:0>6}; }}\n", .{bg}) catch {};
     w.writeByte(0) catch return;
     c.gtk_css_provider_load_from_string(provider, @ptrCast(w.buffered().ptr));
 }
@@ -209,6 +212,7 @@ fn defaultView() layout.ViewState {
 }
 
 fn onStyleChanged(_: ?*anyopaque, _: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
+    updateSwatchCss();
     for (panes.items) |p| p.syncStyle();
     const st = uiStyle();
     for (readers.items) |r| r.thumbs.setStyle(st.dark, st.accent);
@@ -1709,9 +1713,9 @@ const Reader = struct {
         c.gtk_stack_set_visible_child_name(annot_stack, "empty");
 
         const side_stack: *c.AdwViewStack = @ptrCast(c.adw_view_stack_new());
+        gtk.addClass(side_stack, "side-content");
         _ = c.adw_view_stack_add_titled_with_icon(side_stack, @ptrCast(@alignCast(outline_stack)), "contents", "Contents", "view-list-bullet-symbolic");
         const thumbs = try Thumbs.create(gpa, 104);
-        thumbs.transparent = true;
         errdefer thumbs.destroy();
         _ = c.adw_view_stack_add_titled_with_icon(side_stack, thumbs.area, "pages", "Pages", "view-grid-symbolic");
         _ = c.adw_view_stack_add_titled_with_icon(side_stack, @ptrCast(@alignCast(annot_stack)), "annotations", "Notes", "document-edit-symbolic");

@@ -63,9 +63,6 @@ pub const Thumbs = struct {
     render_id: c_uint = 0,
     /// Scroll the current page into view once the widget has a size.
     reveal_pending: bool = true,
-    /// Leave the background to the theme and draw labels in the widget's
-    /// text color, for use inside the sidebar.
-    transparent: bool = false,
 
     pub fn create(gpa: std.mem.Allocator, size: f64) !*Thumbs {
         const self = try gpa.create(Thumbs);
@@ -543,18 +540,12 @@ pub const Thumbs = struct {
     }
 
     fn draw(self: *Thumbs, cr: *c.cairo_t) void {
-        var fg: [3]f64 = if (self.dark) .{ 1, 1, 1 } else .{ 0, 0, 0 };
-        if (self.transparent) {
-            var col: c.GdkRGBA = undefined;
-            c.gtk_widget_get_color(self.area, &col);
-            fg = .{ col.red, col.green, col.blue };
-        } else {
-            viewer.setRgb(cr, if (self.dark) config.current.background_dark else config.current.background_light, 1);
-            c.cairo_paint(cr);
-        }
+        viewer.setRgb(cr, if (self.dark) config.current.background_dark else config.current.background_light, 1);
+        c.cairo_paint(cr);
         const doc = self.doc orelse return;
         const r = self.visibleRange() orelse return;
         const a = self.accent;
+        const fg: f64 = if (self.dark) 1 else 0;
         const has_focus = self.focused() or self.show_cursor;
         const cw = self.cellW();
         const ch = self.cellH();
@@ -568,7 +559,7 @@ pub const Thumbs = struct {
                 c.cairo_fill(cr);
             } else if (self.hover == i) {
                 viewer.roundedRect(cr, o[0] - 7, cy - 7, cw + 14, ch + label_h + 7, 10);
-                c.cairo_set_source_rgba(cr, fg[0], fg[1], fg[2], 0.06);
+                c.cairo_set_source_rgba(cr, fg, fg, fg, 0.06);
                 c.cairo_fill(cr);
             }
             const pr = self.pageRect(i);
@@ -620,7 +611,7 @@ pub const Thumbs = struct {
                 c.cairo_set_source_rgba(cr, a[0], a[1], a[2], 1);
                 c.cairo_fill(cr);
                 c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
-            } else c.cairo_set_source_rgba(cr, fg[0], fg[1], fg[2], 0.65);
+            } else c.cairo_set_source_rgba(cr, fg, fg, fg, 0.65);
             c.cairo_move_to(cr, lx, ly);
             c.pango_cairo_show_layout(cr, label);
         }
