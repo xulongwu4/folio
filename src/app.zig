@@ -1714,6 +1714,7 @@ const Reader = struct {
 
         const side_stack: *c.AdwViewStack = @ptrCast(c.adw_view_stack_new());
         gtk.addClass(side_stack, "side-content");
+        gtk.addClass(side_stack, "side-pane");
         _ = c.adw_view_stack_add_titled_with_icon(side_stack, @ptrCast(@alignCast(outline_stack)), "contents", "Contents", "view-list-bullet-symbolic");
         const thumbs = try Thumbs.create(gpa, 104);
         errdefer thumbs.destroy();
@@ -1724,11 +1725,16 @@ const Reader = struct {
         c.adw_view_switcher_set_policy(@ptrCast(@alignCast(switcher)), c.ADW_VIEW_SWITCHER_POLICY_WIDE);
         gtk.addClass(switcher, "side-switcher");
         const side_view = c.adw_toolbar_view_new();
-        gtk.addClass(side_view, "side-pane");
         const side_header = c.adw_header_bar_new();
         c.adw_header_bar_set_title_widget(@ptrCast(@alignCast(side_header)), switcher);
         c.adw_toolbar_view_add_top_bar(@ptrCast(@alignCast(side_view)), side_header);
         c.adw_toolbar_view_set_content(@ptrCast(@alignCast(side_view)), @ptrCast(@alignCast(side_stack)));
+        // Let the shadow of the sidebar content reach past the sidebar.
+        var clip: ?*c.GtkWidget = c.gtk_widget_get_parent(@ptrCast(@alignCast(side_stack)));
+        while (clip) |w| : (clip = c.gtk_widget_get_parent(w)) {
+            c.gtk_widget_set_overflow(w, c.GTK_OVERFLOW_VISIBLE);
+            if (w == side_view) break;
+        }
 
         const split: *c.AdwOverlaySplitView = @ptrCast(c.adw_overlay_split_view_new());
         c.adw_overlay_split_view_set_sidebar(split, side_view);
