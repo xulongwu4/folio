@@ -1711,6 +1711,7 @@ const Reader = struct {
         const side_stack: *c.AdwViewStack = @ptrCast(c.adw_view_stack_new());
         _ = c.adw_view_stack_add_titled_with_icon(side_stack, @ptrCast(@alignCast(outline_stack)), "contents", "Contents", "view-list-bullet-symbolic");
         const thumbs = try Thumbs.create(gpa, 104);
+        thumbs.transparent = true;
         errdefer thumbs.destroy();
         _ = c.adw_view_stack_add_titled_with_icon(side_stack, thumbs.area, "pages", "Pages", "view-grid-symbolic");
         _ = c.adw_view_stack_add_titled_with_icon(side_stack, @ptrCast(@alignCast(annot_stack)), "annotations", "Notes", "document-edit-symbolic");

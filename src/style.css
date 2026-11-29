@@ -43,8 +43,10 @@
   padding: 2px 0;
 }
 
-/* Keep the outline readable under GTK_THEME overrides. */
-.outline {
+/* Keep the sidebar lists on the sidebar background under GTK_THEME
+   overrides. */
+.outline,
+.annot-list {
   padding: 6px;
   background: none;
 }
