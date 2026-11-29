@@ -32,11 +32,11 @@
 
 /* Toasts: the same dark look as the command bar and the page pill,
    whatever the GTK theme does with them. */
-/* Toasts sit where the command bar opens and match its size. */
+/* Toasts sit where the command bar opens, with its height and corners.
+   They fit their text, so the close button stays next to it. */
 toast,
 toast:backdrop {
   margin: 12px 12px 28px 12px;
-  min-width: 538px;
   min-height: 40px;
   padding: 7px 8px 7px 16px;
   border-radius: 16px;
@@ -52,6 +52,7 @@ toast:backdrop label {
 }
 
 toast button.circular.flat.image-button {
+  margin-left: 10px;
   color: rgb(255 255 255 / 70%);
 }
 
