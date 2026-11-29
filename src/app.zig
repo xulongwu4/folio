@@ -1867,12 +1867,12 @@ const Reader = struct {
         c.adw_toolbar_view_set_top_bar_style(toolbar, c.ADW_TOOLBAR_RAISED);
         c.adw_toolbar_view_add_top_bar(toolbar, header);
         c.adw_toolbar_view_add_top_bar(toolbar, @ptrCast(@alignCast(tab_bar)));
-        c.adw_toolbar_view_set_content(toolbar, overlay);
-        c.adw_overlay_split_view_set_content(split, @ptrCast(@alignCast(toolbar)));
-
+        // Toasts cover the page area like the command bar, so they line up with it.
         const toasts: *c.AdwToastOverlay = @ptrCast(c.adw_toast_overlay_new());
-        c.adw_toast_overlay_set_child(toasts, @ptrCast(@alignCast(split)));
-        c.adw_application_window_set_content(@ptrCast(@alignCast(win)), @ptrCast(@alignCast(toasts)));
+        c.adw_toast_overlay_set_child(toasts, overlay);
+        c.adw_toolbar_view_set_content(toolbar, @ptrCast(@alignCast(toasts)));
+        c.adw_overlay_split_view_set_content(split, @ptrCast(@alignCast(toolbar)));
+        c.adw_application_window_set_content(@ptrCast(@alignCast(win)), @ptrCast(@alignCast(split)));
 
         self.* = .{
             .window = win,
