@@ -25,6 +25,10 @@ pub const Command = union(enum) {
     /// Save annotations into the PDF, or into a copy at the given path.
     write: ?[]const u8,
     annotations,
+    /// Page thumbnails in the sidebar.
+    pages,
+    /// Page thumbnails over the whole pane.
+    overview,
     /// Palette index.
     color: u8,
     /// Font family for text boxes; null shows the current one.
@@ -67,6 +71,8 @@ pub const specs = [_]Spec{
     .{ .name = "quit", .usage = "quit" },
     .{ .name = "write", .usage = "write [path]" },
     .{ .name = "annotations", .usage = "annotations" },
+    .{ .name = "pages", .usage = "pages" },
+    .{ .name = "overview", .usage = "overview" },
     .{ .name = "color", .usage = "color yellow|green|blue|pink|orange|purple" },
     .{ .name = "font", .usage = "font [family|system|sans|serif|monospace]" },
     .{ .name = "draw", .usage = "draw" },
@@ -152,6 +158,8 @@ pub fn parse(line: []const u8) Command {
     if (eql(u8, name, "quit")) return .quit;
     if (eql(u8, name, "write")) return .{ .write = if (arg.len > 0) arg else null };
     if (eql(u8, name, "annotations")) return .annotations;
+    if (eql(u8, name, "pages")) return .pages;
+    if (eql(u8, name, "overview")) return .overview;
     if (eql(u8, name, "color")) return .{ .color = @intCast(annotations.colorIndex(arg) orelse return usage) };
     if (eql(u8, name, "font")) return .{ .font = if (arg.len > 0) arg else null };
     if (eql(u8, name, "draw")) return .draw;
@@ -247,6 +255,8 @@ test "annotation commands" {
     try std.testing.expectEqual(Command{ .color = 2 }, parse("color blue"));
     try std.testing.expectEqual(Command.annotations, parse("ann"));
     try std.testing.expectEqual(Command.draw, parse("dr"));
+    try std.testing.expectEqual(Command.pages, parse("pages"));
+    try std.testing.expectEqual(Command.overview, parse("ov"));
     try std.testing.expectEqualStrings("Google Sans Text", parse("font Google Sans Text").font.?);
     try std.testing.expectEqual(@as(?[]const u8, null), parse("fo").font);
 }

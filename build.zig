@@ -26,6 +26,8 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(exe);
+    // File managers use this to make PDF thumbnails with "folio --thumbnail".
+    b.installFile("data/folio.thumbnailer", "share/thumbnailers/folio.thumbnailer");
 
     const run_step = b.step("run", "Run Folio");
     const run_cmd = b.addRunArtifact(exe);

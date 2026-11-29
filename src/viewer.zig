@@ -1510,11 +1510,11 @@ pub const Viewer = struct {
 };
 
 
-fn setRgb(cr: *c.cairo_t, color: u32, alpha: f64) void {
+pub fn setRgb(cr: *c.cairo_t, color: u32, alpha: f64) void {
     c.cairo_set_source_rgba(cr, rgb(@truncate(color >> 16)), rgb(@truncate(color >> 8)), rgb(@truncate(color)), alpha);
 }
 
-fn drawAnnot(cr: *c.cairo_t, a: annotations.Annot, left: f64, top: f64, s: f64, night: bool) void {
+pub fn drawAnnot(cr: *c.cairo_t, a: annotations.Annot, left: f64, top: f64, s: f64, night: bool) void {
     switch (a.kind) {
         .highlight => {
             c.cairo_save(cr);
@@ -1588,7 +1588,7 @@ fn drawNoteIcon(cr: *c.cairo_t, x: f64, y: f64, size: f64, color: u32) void {
     c.cairo_stroke(cr);
 }
 
-fn snap(v: f64, dev: f64) f64 {
+pub fn snap(v: f64, dev: f64) f64 {
     return @round(v * dev) / dev;
 }
 
@@ -1596,7 +1596,7 @@ fn rgb(v: u8) f64 {
     return @as(f64, @floatFromInt(v)) / 255;
 }
 
-fn roundedRect(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, r: f64) void {
+pub fn roundedRect(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, r: f64) void {
     const pi: f64 = std.math.pi;
     c.cairo_new_sub_path(cr);
     c.cairo_arc(cr, x + w - r, y + r, r, -pi / 2, 0);
@@ -1607,7 +1607,7 @@ fn roundedRect(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, r: f64) void {
 }
 
 /// Soft layered shadow under a page.
-fn drawShadow(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, dark: bool) void {
+pub fn drawShadow(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, dark: bool) void {
     const base: f64 = if (dark) 0.22 else 0.07;
     var k: f64 = 1;
     while (k <= 6) : (k += 1) {

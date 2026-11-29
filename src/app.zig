@@ -16,6 +16,7 @@ const Book = @import("book.zig").Book;
 const Session = @import("session.zig").Session;
 const config = @import("config.zig");
 const text_mod = @import("text.zig");
+const Thumbs = @import("thumbs.zig").Thumbs;
 
 const gpa = std.heap.c_allocator;
 const css = @embedFile("style.css");
@@ -141,7 +142,12 @@ fn applyConfig(old: config.Config, initial: bool) void {
     for (panes.items) |p| {
         p.viewer.refresh(relayout);
         p.syncPopovers();
+        if (p.overview) |t| {
+            if (old.thumbnail_size != cur.thumbnail_size) t.setSize(cur.thumbnail_size);
+            t.refresh();
+        }
     }
+    for (readers.items) |r| r.thumbs.refresh();
 }
 
 /// Colors of the swatch buttons: between the highlight and the ink color.
@@ -204,6 +210,21 @@ fn defaultView() layout.ViewState {
 
 fn onStyleChanged(_: ?*anyopaque, _: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {
     for (panes.items) |p| p.syncStyle();
+    const st = uiStyle();
+    for (readers.items) |r| r.thumbs.setStyle(st.dark, st.accent);
+}
+
+const UiStyle = struct { dark: bool, accent: [3]f64 };
+
+/// Dark mode and the accent color of the desktop.
+fn uiStyle() UiStyle {
+    const sm = c.adw_style_manager_get_default();
+    var accent: [3]f64 = .{ 0.21, 0.52, 0.89 };
+    if (c.adw_style_manager_get_accent_color_rgba(sm)) |rgba| {
+        accent = .{ rgba.*.red, rgba.*.green, rgba.*.blue };
+        c.gdk_rgba_free(rgba);
+    }
+    return .{ .dark = c.adw_style_manager_get_dark(sm) != 0, .accent = accent };
 }
 
 fn onActivate(app: ?*c.GtkApplication, _: ?*anyopaque) callconv(.c) void {
@@ -352,6 +373,7 @@ fn bookEdited(book: *Book) void {
     for (panes.items) |p| if (p.book == book) {
         p.viewer.annotsChanged();
         p.syncPopovers();
+        if (p.overview) |t| t.annotsChanged();
     };
     refreshReaders(book);
 }
@@ -360,6 +382,7 @@ fn refreshReaders(book: *Book) void {
     for (readers.items) |r| if (r.shown_book == book) {
         r.rebuildAnnotList();
         r.updateTitle();
+        r.thumbs.annotsChanged();
     };
 }
 
@@ -369,6 +392,7 @@ fn forgetBook(book: *Book) void {
         r.shown_book = null;
         r.loadOutline();
         r.rebuildAnnotList();
+        r.syncThumbs();
     };
 }
 
@@ -387,6 +411,9 @@ const Pane = struct {
     chip: *c.GtkLabel,
     controllers: [3]*c.GtkEventController,
     focus_time: u64 = 0,
+    /// Page thumbnails over the whole pane, made when first shown.
+    overview: ?*Thumbs = null,
+    overview_shown: bool = false,
 
     pill: *c.GtkRevealer,
     pill_label: *c.GtkLabel,
@@ -648,6 +675,7 @@ const Pane = struct {
             const w: *c.GtkWidget = @ptrCast(@alignCast(pop));
             if (c.gtk_widget_get_parent(w) != null) c.gtk_widget_unparent(w);
         }
+        if (self.overview) |t| t.destroy();
         c.g_object_unref(self.viewer.area);
         c.g_object_unref(self.root);
         gpa.destroy(self);
@@ -674,7 +702,51 @@ const Pane = struct {
     }
 
     fn grabFocus(self: *Pane) void {
+        if (self.overview_shown) if (self.overview) |t| {
+            _ = c.gtk_widget_grab_focus(t.area);
+            return;
+        };
         _ = c.gtk_widget_grab_focus(if (self.book != null) self.viewer.area else self.empty_btn);
+    }
+
+    /// Show the overview of all pages, or go back to the page.
+    fn toggleOverview(self: *Pane) void {
+        if (self.overview_shown) return self.closeOverview(true);
+        const b = self.book orelse return;
+        const v = self.viewer;
+        v.cancelMode();
+        v.selectAnnot(null);
+        const t = self.overview orelse blk: {
+            const t = Thumbs.create(gpa, config.current.thumbnail_size) catch return;
+            t.listener = .{ .ctx = self, .activate = &onOverviewActivate };
+            _ = c.gtk_stack_add_named(self.stack, t.area, "overview");
+            self.overview = t;
+            break :blk t;
+        };
+        if (t.doc != &b.doc) t.setDocument(&b.doc, &b.store);
+        const st = uiStyle();
+        t.setStyle(st.dark, st.accent);
+        t.setRecolor(v.recolor);
+        t.setCurrent(v.currentPage());
+        t.cursorTo(v.currentPage());
+        self.overview_shown = true;
+        c.gtk_stack_set_visible_child_name(self.stack, "overview");
+        _ = c.gtk_widget_grab_focus(t.area);
+        self.showPill("Overview  \u{00b7}  h j k l move  \u{00b7}  Enter opens  \u{00b7}  + \u{2212} size  \u{00b7}  Esc back");
+    }
+
+    fn closeOverview(self: *Pane, focus: bool) void {
+        if (!self.overview_shown) return;
+        self.overview_shown = false;
+        c.gtk_revealer_set_reveal_child(self.pill, 0);
+        c.gtk_stack_set_visible_child_name(self.stack, if (self.book != null) "doc" else "empty");
+        if (focus) self.grabFocus();
+    }
+
+    fn onOverviewActivate(ctx: ?*anyopaque, page: usize) void {
+        const self = from(ctx);
+        self.viewer.gotoPage(page);
+        self.closeOverview(true);
     }
 
     /// Show the focus ring only when the tab is split, and the name chip
@@ -733,6 +805,7 @@ const Pane = struct {
 
     /// Show book, which already counts this pane in its references.
     fn attach(self: *Pane, book: *Book, st: ?layout.ViewState) void {
+        self.closeOverview(false);
         self.detach();
         self.book = book;
         self.shown_page = std.math.maxInt(usize);
@@ -745,8 +818,12 @@ const Pane = struct {
     fn reattach(self: *Pane, st: ?layout.ViewState) void {
         const b = self.book.?;
         self.viewer.setStore(&b.store);
-        c.gtk_stack_set_visible_child_name(self.stack, "doc");
+        c.gtk_stack_set_visible_child_name(self.stack, if (self.overview_shown) "overview" else "doc");
         self.viewer.setDocument(&b.doc, st);
+        if (self.overview) |t| {
+            t.setDocument(&b.doc, &b.store);
+            t.setCurrent(self.viewer.currentPage());
+        }
         onModeChanged(self);
     }
 
@@ -758,11 +835,13 @@ const Pane = struct {
         c.gtk_popover_popdown(self.annot_pop);
         self.viewer.setDocument(null, null);
         self.viewer.setStore(null);
+        if (self.overview) |t| t.setDocument(null, null);
     }
 
     /// Save the reading position and let go of the book.
     fn detach(self: *Pane) void {
         const book = self.book orelse return;
+        self.closeOverview(false);
         self.saveSession();
         self.detachViewer();
         self.book = null;
@@ -843,13 +922,9 @@ const Pane = struct {
         v.nextMatch(forward, n);
     }
     fn syncStyle(self: *Pane) void {
-        const sm = c.adw_style_manager_get_default();
-        var accent: [3]f64 = .{ 0.21, 0.52, 0.89 };
-        if (c.adw_style_manager_get_accent_color_rgba(sm)) |rgba| {
-            accent = .{ rgba.*.red, rgba.*.green, rgba.*.blue };
-            c.gdk_rgba_free(rgba);
-        }
-        self.viewer.setStyle(c.adw_style_manager_get_dark(sm) != 0, accent);
+        const st = uiStyle();
+        self.viewer.setStyle(st.dark, st.accent);
+        if (self.overview) |t| t.setStyle(st.dark, st.accent);
     }
     fn deleteAnnot(self: *Pane, id: ?u64) void {
         const target = id orelse return self.toast("Select an annotation first", .{});
@@ -1411,7 +1486,10 @@ const Pane = struct {
     fn onViewerChanged(ctx: ?*anyopaque) void {
         const self = from(ctx);
         self.pagePill();
-        if (self.isActive()) self.win.updateTitle();
+        if (self.isActive()) {
+            self.win.updateTitle();
+            if (self.book != null and self.win.shown_book == self.book) self.win.thumbs.setCurrent(self.viewer.currentPage());
+        }
         // Save the position shortly after the view settles, so a crash or kill loses little.
         if (self.save_timeout == 0) self.save_timeout = c.g_timeout_add_seconds(2, &onSaveTimeout, self);
     }
@@ -1567,6 +1645,8 @@ const Reader = struct {
     side_stack: *c.AdwViewStack,
     annot_stack: *c.GtkStack,
     annot_list: *c.GtkListBox,
+    /// Page thumbnails in the sidebar.
+    thumbs: *Thumbs,
     /// Annotation id of each list row.
     annot_ids: std.ArrayList(u64) = .empty,
     /// Book whose outline and annotations the sidebar shows.
@@ -1630,10 +1710,13 @@ const Reader = struct {
 
         const side_stack: *c.AdwViewStack = @ptrCast(c.adw_view_stack_new());
         _ = c.adw_view_stack_add_titled_with_icon(side_stack, @ptrCast(@alignCast(outline_stack)), "contents", "Contents", "view-list-bullet-symbolic");
+        const thumbs = try Thumbs.create(gpa, 104);
+        errdefer thumbs.destroy();
+        _ = c.adw_view_stack_add_titled_with_icon(side_stack, thumbs.area, "pages", "Pages", "view-grid-symbolic");
         _ = c.adw_view_stack_add_titled_with_icon(side_stack, @ptrCast(@alignCast(annot_stack)), "annotations", "Annotations", "document-edit-symbolic");
         const switcher = c.adw_view_switcher_new();
         c.adw_view_switcher_set_stack(@ptrCast(@alignCast(switcher)), side_stack);
-        c.adw_view_switcher_set_policy(@ptrCast(@alignCast(switcher)), c.ADW_VIEW_SWITCHER_POLICY_WIDE);
+        c.adw_view_switcher_set_policy(@ptrCast(@alignCast(switcher)), c.ADW_VIEW_SWITCHER_POLICY_NARROW);
         const side_view = c.adw_toolbar_view_new();
         const side_header = c.adw_header_bar_new();
         c.adw_header_bar_set_title_widget(@ptrCast(@alignCast(side_header)), switcher);
@@ -1763,12 +1846,17 @@ const Reader = struct {
             .side_stack = side_stack,
             .annot_stack = annot_stack,
             .annot_list = annot_list,
+            .thumbs = thumbs,
             .bar = bar,
             .bar_prompt = bar_prompt,
             .bar_entry = bar_entry,
             .bar_hint = bar_hint,
         };
         c.gtk_toggle_button_set_active(self.recolor_btn, @intFromBool(nightStart()));
+        thumbs.listener = .{ .ctx = self, .activate = &onThumbActivate };
+        thumbs.setRecolor(nightStart());
+        const st = uiStyle();
+        thumbs.setStyle(st.dark, st.accent);
 
         gtk.connect(outline_list, "row-activated", &onOutlineActivated, self);
         gtk.connect(annot_list, "row-activated", &onAnnotActivated, self);
@@ -1826,6 +1914,65 @@ const Reader = struct {
         if (self.active) |p| p.grabFocus();
     }
 
+    /// Point the Pages sidebar at the book it should show.
+    fn syncThumbs(self: *Reader) void {
+        const b = self.shown_book;
+        self.thumbs.setDocument(if (b) |x| &x.doc else null, if (b) |x| &x.store else null);
+        if (self.active) |p| if (p.book != null and p.book == b) self.thumbs.setCurrent(p.viewer.currentPage());
+    }
+
+    fn onThumbActivate(ctx: ?*anyopaque, page: usize) void {
+        const self = from(ctx);
+        const p = self.active orelse return;
+        if (p.book == null) return;
+        p.closeOverview(false);
+        p.viewer.gotoPage(page);
+        if (c.adw_overlay_split_view_get_collapsed(self.split) != 0) self.hideOutline();
+    }
+
+    fn thumbsFocused(self: *Reader, t: *Thumbs) bool {
+        const focus = c.gtk_window_get_focus(self.window) orelse return false;
+        return focus == t.area;
+    }
+
+    /// Keys of a thumbnail grid; returns false for actions it leaves to
+    /// the pane.
+    fn thumbsAction(self: *Reader, p: *Pane, t: *Thumbs, a: keymap.Action) bool {
+        const overview = p.overview_shown and p.overview == t;
+        const screen: i64 = @intCast(t.screenRows());
+        const half: i64 = @max(1, @divTrunc(screen, 2));
+        switch (a) {
+            .scroll_down => |n| t.moveRows(n),
+            .scroll_up => |n| t.moveRows(-@as(i64, n)),
+            .scroll_right => |n| t.moveCursor(n),
+            .scroll_left => |n| t.moveCursor(-@as(i64, n)),
+            .next_page => |n| t.moveCursor(n),
+            .prev_page => |n| t.moveCursor(-@as(i64, n)),
+            .half_down => |n| t.moveRows(half * n),
+            .half_up => |n| t.moveRows(-half * n),
+            .screen_down => |n| t.moveRows(screen * n),
+            .screen_up => |n| t.moveRows(-screen * n),
+            .first_page => t.cursorTo(0),
+            .last_page => t.cursorTo(t.count() -| 1),
+            .goto_page => |n| {
+                t.cursorTo(n -| 1);
+                t.activateCursor();
+            },
+            .zoom_in => |n| t.zoom(std.math.pow(f64, 1.15, f(n))),
+            .zoom_out => |n| t.zoom(std.math.pow(f64, 1.15, -f(n))),
+            .escape => if (overview) p.closeOverview(true) else self.hideOutline(),
+            .toggle_overview => if (overview) p.closeOverview(true) else return false,
+            .toggle_pages => if (overview) return false else self.hideOutline(),
+            // Actions on the page itself: go back to it first.
+            .visual, .add_note, .add_text, .draw, .search, .search_next, .search_prev, .fit_width, .fit_page, .zoom_reset, .delete_annot, .edit_annot => {
+                if (overview) p.closeOverview(true) else self.focusActive();
+                return false;
+            },
+            else => return false,
+        }
+        return true;
+    }
+
     fn outline(self: *Reader) []document.OutlineItem {
         return if (self.shown_book) |b| b.outline else &.{};
     }
@@ -1851,7 +1998,8 @@ const Reader = struct {
             self.shown_book = p.book;
             self.loadOutline();
             self.rebuildAnnotList();
-        }
+            self.syncThumbs();
+        } else if (p.book != null) self.thumbs.setCurrent(p.viewer.currentPage());
         self.updateTitle();
         self.syncDrawBtn();
         if (p.tab) |t| self.updateTabTitle(t);
@@ -2077,6 +2225,7 @@ const Reader = struct {
             r.loadOutline();
             r.rebuildAnnotList();
             r.updateTitle();
+            r.syncThumbs();
         };
         for (panes.items) |p| if (p.book == book) p.updateChrome();
         if (!ok) return self.toast("Could not reload: {s}", .{if (err) |e| gtk.cstr(e.message) else "unknown error"});
@@ -2166,6 +2315,11 @@ const Reader = struct {
         c.adw_view_stack_set_visible_child_name(self.side_stack, name);
         c.adw_overlay_split_view_set_show_sidebar(self.split, 1);
         if (name[0] == 'a') return self.focusAnnotRow();
+        if (name[0] == 'p') {
+            if (self.active) |p| if (p.book != null) self.thumbs.cursorTo(p.viewer.currentPage());
+            _ = c.gtk_widget_grab_focus(self.thumbs.area);
+            return;
+        }
         if (self.outline().len == 0) return;
         // Focus the entry of the section being read.
         const page = (self.active orelse return).viewer.currentPage();
@@ -2508,6 +2662,8 @@ const Reader = struct {
             .only => self.onlyPane(pane),
             .write => |path| pane.writeAnnots(path),
             .annotations => self.toggleSidebar("annotations"),
+            .pages => self.toggleSidebar("pages"),
+            .overview => pane.toggleOverview(),
             .color => |i| if (v.selectedAnnot()) |id| pane.recolorAnnot(id, i) else v.setColor(i),
             .font => |arg| pane.fontCommand(arg),
             .draw => v.setDrawMode(v.mode != .draw),
@@ -2565,8 +2721,13 @@ const Reader = struct {
             },
             else => {},
         };
+        const grid: ?*Thumbs = if (self.thumbsFocused(self.thumbs)) self.thumbs else if (p.overview_shown) p.overview else null;
+        if (grid) |t| if (keyval == c.GDK_KEY_Return or keyval == c.GDK_KEY_KP_Enter) {
+            t.activateCursor();
+            return 1;
+        };
         const key = toKey(keyval, mods) orelse return 0;
-        if (p.book != null and p.modeKey(key)) return 1;
+        if (grid == null and p.book != null and p.modeKey(key)) return 1;
         const action = self.keys.feed(key);
         const was_pending = self.pending_pill;
         self.pending_pill = self.keys.isPending();
@@ -2580,6 +2741,7 @@ const Reader = struct {
         }
         const a = action orelse return 0;
         if (p.book == null and needsDocument(a)) return 1;
+        if (grid) |t| if (self.thumbsAction(p, t, a)) return 1;
         self.dispatch(a);
         return 1;
     }
@@ -2630,6 +2792,8 @@ const Reader = struct {
             .add_text => if (!v.startHints(.freetext)) p.ftAtView(),
             .draw => v.setDrawMode(v.mode != .draw),
             .toggle_annotations => self.toggleSidebar("annotations"),
+            .toggle_pages => self.toggleSidebar("pages"),
+            .toggle_overview => p.toggleOverview(),
             .delete_annot => p.deleteAnnot(v.selectedAnnot()),
             .edit_annot => if (v.selectedAnnot()) |id| p.openNote(.{ .annot = id }) else self.toast("Select an annotation first", .{}),
             .undo => |n| p.undoRedo(true, n),
@@ -2653,7 +2817,11 @@ const Reader = struct {
     fn onRecolorToggled(btn: ?*c.GtkToggleButton, data: ?*anyopaque) callconv(.c) void {
         const self = from(data);
         const on = c.gtk_toggle_button_get_active(btn) != 0;
-        for (panes.items) |p| p.viewer.setRecolor(on);
+        for (panes.items) |p| {
+            p.viewer.setRecolor(on);
+            if (p.overview) |t| t.setRecolor(on);
+        }
+        for (readers.items) |r| r.thumbs.setRecolor(on);
         if (session.recolor() != on) {
             session.setRecolor(on);
             session.save();
@@ -2794,6 +2962,7 @@ const Reader = struct {
             i += 1;
         }
         c.g_object_unref(self.tab_view);
+        self.thumbs.destroy();
         self.annot_ids.deinit(gpa);
         if (std.mem.indexOfScalar(*Reader, readers.items, self)) |idx| _ = readers.swapRemove(idx);
         gpa.destroy(self);
@@ -3066,6 +3235,8 @@ const help_sections = [_]HelpSection{
     } },
     .{ .title = "View", .items = &.{
         .{ .title = "Contents sidebar", .keys = nk(&.{.outline}) },
+        .{ .title = "Page thumbnails sidebar", .keys = nk(&.{.pages}) },
+        .{ .title = "Overview of all pages", .keys = nk(&.{.overview}) },
         .{ .title = "Night mode", .keys = nk(&.{.night}) },
         .{ .title = "Fullscreen", .keys = nk(&.{.fullscreen}) },
         .{ .title = "Hide the header bar", .keys = nk(&.{.chrome}) },

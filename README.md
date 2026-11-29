@@ -9,6 +9,8 @@ A keyboard-driven PDF reader written in Zig, on GTK4, libadwaita and Poppler.
 - Vim-style keys, count prefixes ("12G", "5j") and a ":" command bar with completion.
 - Incremental search with smart case. Matches are highlighted and you move between them with n and N.
 - Outline (table of contents) sidebar that you can use from the keyboard.
+- Page thumbnails in the sidebar and in a full-window overview grid, and a
+  thumbnailer so file managers can show PDF previews.
 - Tabs, and vim-style split panes inside each tab. See [Tabs and panes](#tabs-and-panes).
 - Annotations: highlight, underline, strike out, sticky notes, text boxes and freehand ink, in six colors, with undo and redo. See [Annotations](#annotations).
 - Night mode that recolors pages to light ink on dark paper and keeps images readable.
@@ -45,6 +47,8 @@ Run the unit tests:
 | / then n / N | Search, then next / previous match |
 | : | Command bar |
 | t, Tab, F9 | Toggle the outline |
+| P | Toggle the page thumbnails in the sidebar |
+| O | Toggle the overview grid of all pages |
 | i | Toggle night mode |
 | F, F11 | Fullscreen |
 | b | Hide or show the header bar |
@@ -56,6 +60,34 @@ Run the unit tests:
 | Ctrl-q | Close the window |
 
 Most motions accept a count, for example 5j or 3n.
+
+## Thumbnails
+
+`P` shows small pages in the sidebar, and `O` fills the pane with a grid
+of all pages. Both show annotations and follow night mode. The current page
+has an accent outline.
+
+| Keys | Action |
+| --- | --- |
+| h j k l, arrows | Move the cursor |
+| Ctrl-d / Ctrl-u, Space / Shift-Space | Move half a screen / a screen |
+| gg, G, NG | First, last or page N |
+| Enter, click | Open the page |
+| + / - , Ctrl+scroll | Larger / smaller thumbnails |
+| Esc, P or O | Go back to the page |
+
+Set the overview thumbnail size with `thumbnail-size` in the `[view]`
+section of the config file.
+
+### File manager previews
+
+`zig build --prefix ~/.local` also installs
+`share/thumbnailers/folio.thumbnailer`, which lets file managers that follow
+the freedesktop thumbnailer spec (Nautilus, Nemo, Caja and others) render
+PDF previews with `folio --thumbnail SIZE INPUT OUTPUT`. The preview shows
+the first page with the annotations saved in the PDF. If another PDF
+thumbnailer, such as Evince's, is installed too, the file manager picks one
+of them. Clear `~/.cache/thumbnails` to make it render previews again.
 
 ## Tabs and panes
 
@@ -178,7 +210,7 @@ line number, and the rest of the file still applies.
 
 | Section | Settings |
 | --- | --- |
-| `[view]` | theme, fit, zoom, smooth scrolling, scroll and zoom steps, page gap and margin, hint characters |
+| `[view]` | theme, fit, zoom, smooth scrolling, scroll and zoom steps, page gap and margin, hint characters, overview thumbnail size |
 | `[colors]` | page background (light and dark), search matches, the current match, the selection, hints |
 | `[night]` | night mode at start (remember, on, off), paper and ink colors, highlight opacity |
 | `[annotations]` | the six palette colors, the default color, highlight opacity |
@@ -214,6 +246,7 @@ Type ":" and then a command. Unique prefixes work, and Tab completes.
     :tabnew [path]    :tabclose        :split [path]    :vsplit [path]
     :close            :only
     :write [path]     :annotations     :color yellow|green|blue|pink|orange|purple
+    :pages            :overview
     :draw             :font [family]   :config [edit|reload]
 
 ## Layout
@@ -224,6 +257,8 @@ Type ":" and then a command. Unique prefixes work, and Tab completes.
     src/book.zig       an open document shared by panes: outline, annotations,
                        sidecar file, export
     src/viewer.zig     page canvas: scrolling, zoom, render cache, search
+    src/thumbs.zig     thumbnail grid for the sidebar and the overview
+    src/thumbnailer.zig  "folio --thumbnail" for file managers
     src/document.zig   Poppler wrapper: pages, outline, search, rendering, recolor,
                        annotation import and export
     src/freetext.zig   text box layout, fonts and drawing
