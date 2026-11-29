@@ -117,6 +117,7 @@ fn applyConfig(old: config.Config, initial: bool) void {
     const cur = &config.current;
     keymap.normal_bindings = cur.normal_keys;
     keymap.visual_bindings = cur.visual_keys;
+    keymap.draw_bindings = cur.draw_keys;
     for (readers.items) |r| r.keys.reset();
     const relayout = initial or old.margin != cur.margin or old.page_gap != cur.page_gap;
     layout.margin = cur.margin;
@@ -444,6 +445,14 @@ const Pane = struct {
     ft_ctls: [2]*c.GtkEventController,
     ft_id: u32,
     ft_btns: [4]*c.GtkWidget,
+    /// Thinner and thicker buttons of annot_pop, shown for drawings.
+    width_btns: [2]*c.GtkWidget,
+    /// Floating toolbar of draw mode.
+    draw_bar: *c.GtkRevealer,
+    tool_btns: [tool_count]*c.GtkToggleButton,
+    draw_swatches: [6]*c.GtkWidget,
+    width_label: *c.GtkLabel,
+    draw_syncing: bool = false,
     ft_target: FtTarget = .none,
     ft_page: u32 = 0,
     ft_x: f64 = 0,
@@ -493,7 +502,68 @@ const Pane = struct {
             actionButton(annot_box, null, label, tip, 3 + i, &onAnnotAction, self);
             ft_btns[i] = c.gtk_widget_get_last_child(annot_box).?;
         }
+        var width_btns: [2]*c.GtkWidget = undefined;
+        for ([_][*:0]const u8{ "\u{2212}", "+" }, [_][*:0]const u8{ "Thinner ([)", "Thicker (])" }, 0..) |label, tip, i| {
+            actionButton(annot_box, null, label, tip, 7 + i, &onAnnotAction, self);
+            width_btns[i] = c.gtk_widget_get_last_child(annot_box).?;
+        }
         const annot_pop = makePopover(viewer.area, annot_box, false);
+
+        // Floating toolbar of draw mode: tools, colors, width.
+        const draw_box = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 2);
+        gtk.addClass(draw_box, "draw-toolbar");
+        var tool_btns: [tool_count]*c.GtkToggleButton = undefined;
+        for (std.meta.tags(viewer_mod.Tool), 0..) |t, i| {
+            const b: *c.GtkToggleButton = @ptrCast(@alignCast(c.gtk_toggle_button_new()));
+            const icon = c.gtk_drawing_area_new();
+            c.gtk_drawing_area_set_content_width(@ptrCast(@alignCast(icon)), 16);
+            c.gtk_drawing_area_set_content_height(@ptrCast(@alignCast(icon)), 16);
+            c.gtk_drawing_area_set_draw_func(@ptrCast(@alignCast(icon)), &drawToolIcon, @ptrFromInt(@intFromEnum(t) + 1), null);
+            c.gtk_button_set_child(@ptrCast(b), icon);
+            gtk.addClass(b, "flat");
+            gtk.addClass(b, "tool");
+            var tip: [48]u8 = undefined;
+            var kb: [24]u8 = undefined;
+            c.gtk_widget_set_tooltip_text(@ptrCast(b), gtk.printZ(&tip, "{s} ({s})", .{ t.label(), drawKeyName(@enumFromInt(i), &kb) }));
+            c.gtk_widget_set_focus_on_click(@ptrCast(b), 0);
+            c.gtk_widget_set_focusable(@ptrCast(b), 0);
+            if (i > 0) c.gtk_toggle_button_set_group(b, tool_btns[0]);
+            c.g_object_set_data(@ptrCast(b), "folio-tool", @ptrFromInt(@intFromEnum(t) + 1));
+            gtk.connect(b, "toggled", &onToolToggled, self);
+            c.gtk_box_append(@ptrCast(@alignCast(draw_box)), @ptrCast(b));
+            tool_btns[i] = b;
+        }
+        c.gtk_box_append(@ptrCast(@alignCast(draw_box)), c.gtk_separator_new(c.GTK_ORIENTATION_VERTICAL));
+        appendSwatches(draw_box, self);
+        var draw_swatches: [6]*c.GtkWidget = undefined;
+        {
+            var w = c.gtk_widget_get_last_child(draw_box);
+            var k: usize = 6;
+            while (k > 0) : (w = c.gtk_widget_get_prev_sibling(w)) {
+                k -= 1;
+                draw_swatches[k] = w.?;
+            }
+        }
+        c.gtk_box_append(@ptrCast(@alignCast(draw_box)), c.gtk_separator_new(c.GTK_ORIENTATION_VERTICAL));
+        actionButton(draw_box, null, "\u{2212}", "Thinner ([)", 1, &onDrawAction, self);
+        const width_label: *c.GtkLabel = @ptrCast(c.gtk_label_new("2 pt"));
+        gtk.addClass(width_label, "width");
+        c.gtk_label_set_width_chars(width_label, 5);
+        c.gtk_box_append(@ptrCast(@alignCast(draw_box)), @ptrCast(@alignCast(width_label)));
+        actionButton(draw_box, null, "+", "Thicker (])", 2, &onDrawAction, self);
+        c.gtk_box_append(@ptrCast(@alignCast(draw_box)), c.gtk_separator_new(c.GTK_ORIENTATION_VERTICAL));
+        actionButton(draw_box, null, "Done", "Leave draw mode (Esc)", 3, &onDrawAction, self);
+        {
+            var w = c.gtk_widget_get_first_child(draw_box);
+            while (w) |x| : (w = c.gtk_widget_get_next_sibling(x)) c.gtk_widget_set_focusable(x, 0);
+        }
+        const draw_bar: *c.GtkRevealer = @ptrCast(@alignCast(c.gtk_revealer_new()));
+        c.gtk_revealer_set_transition_type(draw_bar, c.GTK_REVEALER_TRANSITION_TYPE_CROSSFADE);
+        c.gtk_revealer_set_child(draw_bar, draw_box);
+        c.gtk_widget_set_halign(@ptrCast(@alignCast(draw_bar)), c.GTK_ALIGN_CENTER);
+        c.gtk_widget_set_valign(@ptrCast(@alignCast(draw_bar)), c.GTK_ALIGN_START);
+        c.gtk_widget_set_margin_top(@ptrCast(@alignCast(draw_bar)), 12);
+        c.gtk_overlay_add_overlay(@ptrCast(@alignCast(overlay)), @ptrCast(@alignCast(draw_bar)));
 
         const note_title: *c.GtkLabel = @ptrCast(c.gtk_label_new("Note"));
         gtk.addClass(note_title, "heading");
@@ -639,6 +709,11 @@ const Pane = struct {
             .ft_ctls = .{ ft_keys.?, ft_focus.? },
             .ft_id = ft_counter,
             .ft_btns = ft_btns,
+            .width_btns = width_btns,
+            .draw_bar = draw_bar,
+            .tool_btns = tool_btns,
+            .draw_swatches = draw_swatches,
+            .width_label = width_label,
         };
         gtk.connect(overlay, "get-child-position", &onChildPosition, self);
         gtk.connect(c.gtk_text_view_get_buffer(ft_view), "changed", &onFtChanged, self);
@@ -947,7 +1022,7 @@ const Pane = struct {
     fn recolorAnnot(self: *Pane, id: u64, idx: usize) void {
         const a = self.store().get(id) orelse return;
         var updated = a.*;
-        updated.color = annotations.colorFor(a.kind, idx);
+        updated.color = annotations.colorOf(a.*, idx);
         self.viewer.setColor(idx);
         if (updated.color == a.color) return;
         self.store().update(id, updated) catch return;
@@ -1006,15 +1081,15 @@ const Pane = struct {
                 return true;
             },
             .draw => {
-                if (key.special == .escape) {
-                    v.setDrawMode(false);
-                    return true;
+                const id = keymap.drawKey(key) orelse return false;
+                if (id != .done and self.win.keys.isPending()) return false;
+                switch (id) {
+                    .thinner => v.stepToolWidth(false),
+                    .thicker => v.stepToolWidth(true),
+                    .done => v.setDrawMode(false),
+                    else => if (id.color()) |i| v.setColor(i) else if (std.meta.stringToEnum(viewer_mod.Tool, @tagName(id))) |t| v.setTool(t),
                 }
-                if (digit and !self.win.keys.isPending()) {
-                    v.setColor(key.char - '1');
-                    return true;
-                }
-                return false;
+                return true;
             },
             .normal => {
                 const id = v.selectedAnnot() orelse return false;
@@ -1038,6 +1113,8 @@ const Pane = struct {
                     '>' => return a.kind == .freetext and self.ftStyle(id, .larger),
                     'B' => return a.kind == .freetext and self.ftStyle(id, .box),
                     '0' => return a.kind == .freetext and self.ftStyle(id, .black),
+                    '[' => return a.kind.drawing() and self.widthAnnot(id, false),
+                    ']' => return a.kind.drawing() and self.widthAnnot(id, true),
                     else => {},
                 };
                 if (key.shift and !key.ctrl) switch (key.special) {
@@ -1050,6 +1127,20 @@ const Pane = struct {
                 return false;
             },
         }
+    }
+
+    /// Make the lines of a drawing thinner or thicker.
+    fn widthAnnot(self: *Pane, id: u64, up: bool) bool {
+        const a = self.store().get(id) orelse return false;
+        if (!a.kind.drawing()) return false;
+        const w = annotations.stepWidth(a.strokeWidth(), up);
+        if (w == a.strokeWidth()) return true;
+        var updated = a.*;
+        updated.line_width = w;
+        self.store().update(id, updated) catch return true;
+        self.annotsEdited();
+        onModeChanged(self);
+        return true;
     }
 
     /// Move a note, drawing or text box by (dx, dy) points.
@@ -1391,11 +1482,15 @@ const Pane = struct {
         return switch (v.mode) {
             .hint => "Type the label of a word  \u{00b7}  Esc cancels",
             .visual => gtk.printZ(&self.mode_buf, "VISUAL  \u{00b7}  {s}  \u{00b7}  a highlight  u underline  x strike  n note  y copy  \u{00b7}  1\u{2013}6 color", .{color}),
-            .draw => gtk.printZ(&self.mode_buf, "DRAW  \u{00b7}  {s}  \u{00b7}  drag to draw  \u{00b7}  1\u{2013}6 color  u undo  \u{00b7}  Esc done", .{color}),
+            .draw => if (v.tool == .eraser)
+                gtk.printZ(&self.mode_buf, "DRAW  \u{00b7}  Eraser  \u{00b7}  drag over drawings to erase  u undo  \u{00b7}  Esc done", .{})
+            else
+                gtk.printZ(&self.mode_buf, "DRAW  \u{00b7}  {s}  {s}  {d} pt  \u{00b7}  p m l a r o e tools  [ ] width  1\u{2013}6 color  Shift straight  u undo  \u{00b7}  Esc done", .{ v.tool.label(), color, v.toolWidth() }),
             .normal => blk: {
                 const id = v.selectedAnnot() orelse break :blk null;
                 const a = self.store().get(id) orelse break :blk null;
                 if (a.kind == .freetext) break :blk gtk.printZ(&self.mode_buf, "Text  \u{00b7}  {s}  {s}  {d}pt  {s}  \u{00b7}  e edit  1\u{2013}6 0 color  < > size  B frame  HJKL move  d delete  \u{00b7}  Esc", .{ freetext.family(a.*), colorName(a.color), a.font_size, a.box.label() });
+                if (a.kind.drawing()) break :blk gtk.printZ(&self.mode_buf, "{s}  \u{00b7}  {s}  {d} pt  \u{00b7}  1\u{2013}6 color  [ ] width  HJKL move  drag handles to resize  d delete  \u{00b7}  Esc", .{ a.kind.label(), colorName(a.color), a.strokeWidth() });
                 if (a.kind.movable()) break :blk gtk.printZ(&self.mode_buf, "{s}  \u{00b7}  1\u{2013}6 color  e note  HJKL move  d delete  \u{00b7}  Esc", .{a.kind.label()});
                 break :blk gtk.printZ(&self.mode_buf, "{s}  \u{00b7}  1\u{2013}6 color  e note  d delete  \u{00b7}  Esc", .{a.kind.label()});
             },
@@ -1524,6 +1619,7 @@ const Pane = struct {
     fn onModeChanged(ctx: ?*anyopaque) void {
         const self = from(ctx);
         if (self.isActive()) self.win.syncDrawBtn();
+        self.syncDrawBar();
         self.syncPopovers();
         if (self.modeText()) |t| {
             c.gtk_label_set_text(self.pill_label, t.ptr);
@@ -1533,6 +1629,43 @@ const Pane = struct {
             self.mode_pill = false;
             c.gtk_revealer_set_reveal_child(self.pill, 0);
         }
+    }
+
+    /// Show the draw toolbar in draw mode, with the current tool, color and width.
+    fn syncDrawBar(self: *Pane) void {
+        const v = self.viewer;
+        const drawing = v.mode == .draw;
+        c.gtk_revealer_set_reveal_child(self.draw_bar, @intFromBool(drawing));
+        c.gtk_widget_set_can_target(@ptrCast(@alignCast(self.draw_bar)), @intFromBool(drawing));
+        if (!drawing) return;
+        self.draw_syncing = true;
+        defer self.draw_syncing = false;
+        c.gtk_toggle_button_set_active(self.tool_btns[@intFromEnum(v.tool)], 1);
+        for (self.draw_swatches, 0..) |w, i| {
+            if (i == v.color_idx and v.tool != .eraser) c.gtk_widget_add_css_class(w, "active") else c.gtk_widget_remove_css_class(w, "active");
+        }
+        var buf: [16]u8 = undefined;
+        c.gtk_label_set_text(self.width_label, gtk.printZ(&buf, "{d} pt", .{v.toolWidth()}));
+    }
+
+    fn onToolToggled(btn: ?*c.GtkToggleButton, data: ?*anyopaque) callconv(.c) void {
+        const self = from(data);
+        if (self.draw_syncing or c.gtk_toggle_button_get_active(btn) == 0) return;
+        const raw = @intFromPtr(c.g_object_get_data(@ptrCast(btn), "folio-tool") orelse return);
+        self.viewer.setTool(@enumFromInt(raw - 1));
+        _ = c.gtk_widget_grab_focus(self.viewer.area);
+    }
+
+    fn onDrawAction(btn: ?*c.GtkWidget, data: ?*anyopaque) callconv(.c) void {
+        const self = from(data);
+        const v = self.viewer;
+        switch (actionId(btn)) {
+            1 => v.stepToolWidth(false),
+            2 => v.stepToolWidth(true),
+            3 => v.setDrawMode(false),
+            else => {},
+        }
+        _ = c.gtk_widget_grab_focus(v.area);
     }
 
     fn onViewerMoved(ctx: ?*anyopaque) void {
@@ -1548,8 +1681,11 @@ const Pane = struct {
 
     fn onAnnotClicked(ctx: ?*anyopaque, id: u64, wx: f64, wy: f64) void {
         const self = from(ctx);
-        const is_text = if (self.store().get(id)) |a| a.kind == .freetext else false;
+        const kind: ?annotations.Kind = if (self.store().get(id)) |a| a.kind else null;
+        const is_text = kind == .freetext;
+        const is_drawing = if (kind) |k| k.drawing() else false;
         for (self.ft_btns) |b| c.gtk_widget_set_visible(b, @intFromBool(is_text));
+        for (self.width_btns) |b| c.gtk_widget_set_visible(b, @intFromBool(is_drawing));
         pointTo(self.annot_pop, self.viewer.annotWidgetRect(id) orelse .{ wx, wy, 1, 1 });
         c.gtk_popover_popup(self.annot_pop);
         _ = c.gtk_widget_grab_focus(self.viewer.area);
@@ -1583,6 +1719,8 @@ const Pane = struct {
             4 => _ = self.ftStyle(id, .larger),
             5 => _ = self.ftStyle(id, .box),
             6 => return self.chooseFont(id),
+            7 => _ = self.widthAnnot(id, false),
+            8 => _ = self.widthAnnot(id, true),
             else => {},
         }
         _ = c.gtk_widget_grab_focus(self.viewer.area);
@@ -3175,6 +3313,88 @@ fn colorName(color: u32) []const u8 {
     return if (color == annotations.text_black) "black" else "custom";
 }
 
+const tool_count = std.meta.tags(viewer_mod.Tool).len;
+
+/// The first key bound to a draw tool, for tooltips.
+fn drawKeyName(id: keymap.DrawId, buf: []u8) []const u8 {
+    for (keymap.draw_bindings) |b| if (b.id == id) return keymap.formatSeq(b.seq, .human, buf);
+    return "";
+}
+
+/// A 16x16 icon of a draw tool, in the text color of the button.
+fn drawToolIcon(area: ?*c.GtkDrawingArea, cr: ?*c.cairo_t, w: c_int, h: c_int, data: ?*anyopaque) callconv(.c) void {
+    const t: viewer_mod.Tool = @enumFromInt(@intFromPtr(data) - 1);
+    var fg: c.GdkRGBA = undefined;
+    c.gtk_widget_get_color(@ptrCast(@alignCast(area)), &fg);
+    const k = @as(f64, @floatFromInt(@min(w, h))) / 16;
+    c.cairo_translate(cr, (@as(f64, @floatFromInt(w)) - 16 * k) / 2, (@as(f64, @floatFromInt(h)) - 16 * k) / 2);
+    c.cairo_scale(cr, k, k);
+    c.cairo_set_source_rgba(cr, fg.red, fg.green, fg.blue, fg.alpha);
+    c.cairo_set_line_width(cr, 1.6);
+    c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
+    c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
+    switch (t) {
+        .pen => {
+            c.cairo_move_to(cr, 2, 11);
+            c.cairo_curve_to(cr, 5, 2, 8, 16, 14, 4);
+            c.cairo_stroke(cr);
+        },
+        .marker => {
+            c.cairo_set_line_width(cr, 5);
+            c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_SQUARE);
+            c.cairo_move_to(cr, 4, 12);
+            c.cairo_line_to(cr, 12, 4);
+            c.cairo_push_group(cr);
+            c.cairo_stroke(cr);
+            c.cairo_pop_group_to_source(cr);
+            c.cairo_paint_with_alpha(cr, 0.55);
+        },
+        .line => {
+            c.cairo_move_to(cr, 3, 13);
+            c.cairo_line_to(cr, 13, 3);
+            c.cairo_stroke(cr);
+        },
+        .arrow => {
+            c.cairo_move_to(cr, 3, 13);
+            c.cairo_line_to(cr, 13, 3);
+            c.cairo_move_to(cr, 7, 3);
+            c.cairo_line_to(cr, 13, 3);
+            c.cairo_line_to(cr, 13, 9);
+            c.cairo_stroke(cr);
+        },
+        .rect => {
+            c.cairo_rectangle(cr, 2.5, 4, 11, 8);
+            c.cairo_stroke(cr);
+        },
+        .ellipse => {
+            c.cairo_save(cr);
+            c.cairo_translate(cr, 8, 8);
+            c.cairo_scale(cr, 6, 4.5);
+            c.cairo_arc(cr, 0, 0, 1, 0, 2 * std.math.pi);
+            c.cairo_restore(cr);
+            c.cairo_stroke(cr);
+        },
+        .eraser => {
+            // A tilted eraser block, its tip filled.
+            c.cairo_move_to(cr, 6.5, 13.5);
+            c.cairo_line_to(cr, 2.5, 9.5);
+            c.cairo_line_to(cr, 9, 3);
+            c.cairo_line_to(cr, 13, 7);
+            c.cairo_close_path(cr);
+            c.cairo_stroke(cr);
+            c.cairo_move_to(cr, 6.5, 13.5);
+            c.cairo_line_to(cr, 2.5, 9.5);
+            c.cairo_line_to(cr, 5.75, 6.25);
+            c.cairo_line_to(cr, 9.75, 10.25);
+            c.cairo_close_path(cr);
+            c.cairo_fill(cr);
+            c.cairo_move_to(cr, 6, 14);
+            c.cairo_line_to(cr, 14, 14);
+            c.cairo_stroke(cr);
+        },
+    }
+}
+
 fn makePopover(parent: *c.GtkWidget, child: anytype, autohide: bool) *c.GtkPopover {
     const p: *c.GtkPopover = @ptrCast(@alignCast(c.gtk_popover_new()));
     c.gtk_popover_set_child(p, @ptrCast(@alignCast(child)));
@@ -3287,6 +3507,7 @@ fn toKey(keyval: c_uint, mods: c.GdkModifierType) ?keymap.Key {
 const HelpKeys = union(enum) {
     normal: []const keymap.Id,
     visual: []const keymap.VisualId,
+    draw: []const keymap.DrawId,
     fixed: []const u8,
 };
 
@@ -3318,6 +3539,9 @@ fn helpAccel(keys: HelpKeys, buf: []u8) [:0]const u8 {
         .visual => |ids| for (ids) |id| for (keymap.visual_bindings) |b| {
             if (b.id == id) add(buf, &len, keymap.formatSeq(b.seq, .gtk, &tmp));
         },
+        .draw => |ids| for (ids) |id| for (keymap.draw_bindings) |b| {
+            if (b.id == id) add(buf, &len, keymap.formatSeq(b.seq, .gtk, &tmp));
+        },
     }
     buf[len] = 0;
     return buf[0..len :0];
@@ -3329,6 +3553,10 @@ fn nk(comptime ids: []const keymap.Id) HelpKeys {
 
 fn vk(comptime ids: []const keymap.VisualId) HelpKeys {
     return .{ .visual = ids };
+}
+
+fn dk(comptime ids: []const keymap.DrawId) HelpKeys {
+    return .{ .draw = ids };
 }
 
 fn fx(comptime s: []const u8) HelpKeys {
@@ -3389,7 +3617,6 @@ const help_sections = [_]HelpSection{
         .{ .title = "Text box: cycle the font while typing", .keys = fx("<ctrl>f") },
         .{ .title = "Selected text box: size and frame", .keys = fx("less greater <shift>b") },
         .{ .title = "Move the selected note, drawing or text box", .keys = fx("<shift>h <shift>j <shift>k <shift>l") },
-        .{ .title = "Draw freehand", .keys = nk(&.{.draw}) },
         .{ .title = "Pick a color", .keys = fx("1 2 3 4 5 6") },
         .{ .title = "Edit the note of the selected annotation", .keys = nk(&.{.edit}) },
         .{ .title = "Delete the selected annotation", .keys = nk(&.{.delete}) },
@@ -3397,6 +3624,17 @@ const help_sections = [_]HelpSection{
         .{ .title = "Redo", .keys = nk(&.{.redo}) },
         .{ .title = "Notes sidebar (annotations)", .keys = nk(&.{.annotations}) },
         .{ .title = "Save annotations into the PDF", .keys = nk(&.{.write}) },
+    } },
+    .{ .title = "Drawing", .items = &.{
+        .{ .title = "Draw mode on or off", .keys = nk(&.{.draw}) },
+        .{ .title = "Pen / marker", .keys = dk(&.{ .pen, .marker }) },
+        .{ .title = "Line / arrow", .keys = dk(&.{ .line, .arrow }) },
+        .{ .title = "Rectangle / ellipse (hold Shift for straight lines, squares and circles)", .keys = dk(&.{ .rect, .ellipse }) },
+        .{ .title = "Eraser (removes whole strokes)", .keys = dk(&.{.eraser}) },
+        .{ .title = "Thinner / thicker", .keys = dk(&.{ .thinner, .thicker }) },
+        .{ .title = "Color", .keys = dk(&.{ .color_1, .color_2, .color_3, .color_4, .color_5, .color_6 }) },
+        .{ .title = "Leave draw mode", .keys = dk(&.{.done}) },
+        .{ .title = "Selected drawing: thinner / thicker", .keys = fx("bracketleft bracketright") },
     } },
     .{ .title = "Tabs and Panes", .items = &.{
         .{ .title = "New tab", .keys = nk(&.{.tab_new}) },

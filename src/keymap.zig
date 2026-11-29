@@ -382,6 +382,55 @@ fn toVisual(id: VisualId) VisualAction {
     };
 }
 
+/// Keys of draw mode (D) that pick tools, widths and colors. Other keys
+/// keep their normal meaning, so the page still scrolls.
+pub const DrawId = enum {
+    pen,
+    marker,
+    line,
+    arrow,
+    rect,
+    ellipse,
+    eraser,
+    thinner,
+    thicker,
+    color_1,
+    color_2,
+    color_3,
+    color_4,
+    color_5,
+    color_6,
+    done,
+
+    /// Palette index of a color action.
+    pub fn color(id: DrawId) ?u8 {
+        const i = @intFromEnum(id);
+        const c1 = @intFromEnum(DrawId.color_1);
+        return if (i >= c1 and i <= @intFromEnum(DrawId.color_6)) @intCast(i - c1) else null;
+    }
+};
+
+pub fn defaultDrawKeys(id: DrawId) []const u8 {
+    return switch (id) {
+        .pen => "p",
+        .marker => "m",
+        .line => "l",
+        .arrow => "a",
+        .rect => "r",
+        .ellipse => "o",
+        .eraser => "e",
+        .thinner => "[",
+        .thicker => "]",
+        .color_1 => "1",
+        .color_2 => "2",
+        .color_3 => "3",
+        .color_4 => "4",
+        .color_5 => "5",
+        .color_6 => "6",
+        .done => "<Esc>",
+    };
+}
+
 // ----- key sequences -----
 
 pub const max_seq = 4;
@@ -414,6 +463,7 @@ pub fn Binding(comptime I: type) type {
 
 pub const NormalBinding = Binding(Id);
 pub const VisualBinding = Binding(VisualId);
+pub const DrawBinding = Binding(DrawId);
 
 pub const ParseError = error{ Empty, BadKey, TooLong };
 
@@ -538,12 +588,18 @@ const default_visual_array = blk: {
     @setEvalBranchQuota(200_000);
     break :blk buildDefaults(VisualId, defaultVisualKeys);
 };
+const default_draw_array = blk: {
+    @setEvalBranchQuota(200_000);
+    break :blk buildDefaults(DrawId, defaultDrawKeys);
+};
 pub const default_normal: []const NormalBinding = &default_normal_array;
+pub const default_draw: []const DrawBinding = &default_draw_array;
 pub const default_visual: []const VisualBinding = &default_visual_array;
 
 /// Bindings in effect; the config file replaces them.
 pub var normal_bindings: []const NormalBinding = default_normal;
 pub var visual_bindings: []const VisualBinding = default_visual;
+pub var draw_bindings: []const DrawBinding = default_draw;
 
 /// The name of an action in the config file: "scroll-down".
 pub fn idName(id: anytype, buf: []u8) []const u8 {
@@ -653,6 +709,11 @@ pub const Keymap = struct {
         return null;
     }
 };
+
+pub fn drawKey(key: Key) ?DrawId {
+    const one = [1]Key{normalize(key)};
+    return lookup(DrawId, draw_bindings, &one).exact;
+}
 
 pub fn visualKey(key: Key) ?VisualAction {
     const one = [1]Key{normalize(key)};
@@ -867,6 +928,11 @@ test "annotation keys" {
     try testing.expectEqual(VisualAction{ .annotate = .underline }, visualKey(.{ .char = 'u' }).?);
     try testing.expectEqual(VisualAction{ .annotate = .highlight }, visualKey(.{ .char = '\r' }).?);
     try testing.expectEqual(VisualAction.cancel, visualKey(.{ .special = .escape }).?);
+    try testing.expectEqual(DrawId.marker, drawKey(.{ .char = 'm' }).?);
+    try testing.expectEqual(DrawId.thicker, drawKey(.{ .char = ']' }).?);
+    try testing.expectEqual(@as(?u8, 2), drawKey(.{ .char = '3' }).?.color());
+    try testing.expectEqual(DrawId.done, drawKey(.{ .special = .escape }).?);
+    try testing.expectEqual(@as(?DrawId, null), drawKey(.{ .char = 'j' }));
 }
 
 test "tab and pane keys" {

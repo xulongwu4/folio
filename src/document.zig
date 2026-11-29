@@ -33,7 +33,8 @@ pub var night_ink = [3]u8{ 0xdc, 0xdc, 0xe2 };
 /// Native annotation types that Folio draws and edits itself.
 const own_annots: c.PopplerRenderAnnotsFlags = c.POPPLER_RENDER_ANNOTS_TEXT | c.POPPLER_RENDER_ANNOTS_HIGHLIGHT |
     c.POPPLER_RENDER_ANNOTS_UNDERLINE | c.POPPLER_RENDER_ANNOTS_STRIKEOUT | c.POPPLER_RENDER_ANNOTS_INK |
-    c.POPPLER_RENDER_ANNOTS_POPUP | c.POPPLER_RENDER_ANNOTS_FREETEXT;
+    c.POPPLER_RENDER_ANNOTS_POPUP | c.POPPLER_RENDER_ANNOTS_FREETEXT | c.POPPLER_RENDER_ANNOTS_SQUARE |
+    c.POPPLER_RENDER_ANNOTS_CIRCLE;
 const render_flags: c.PopplerRenderAnnotsFlags = c.POPPLER_RENDER_ANNOTS_ALL & ~own_annots;
 
 fn ownKind(annot: *c.PopplerAnnot) ?annotations.Kind {
@@ -44,6 +45,8 @@ fn ownKind(annot: *c.PopplerAnnot) ?annotations.Kind {
         c.POPPLER_ANNOT_TEXT => .note,
         c.POPPLER_ANNOT_INK => .ink,
         c.POPPLER_ANNOT_FREE_TEXT => .freetext,
+        c.POPPLER_ANNOT_SQUARE => .rect,
+        c.POPPLER_ANNOT_CIRCLE => .ellipse,
         else => null,
     };
 }
@@ -276,6 +279,9 @@ pub const Document = struct {
                         try rects.append(gpa, .{ .x1 = x, .y1 = top, .x2 = x + annotations.note_size, .y2 = top + annotations.note_size });
                     },
                     .ink => {
+                        var bw: f64 = 0;
+                        if (c.poppler_annot_get_border_width(annot, &bw) != 0) a.line_width = bw;
+                        if (c.poppler_annot_markup_get_opacity(@ptrCast(annot)) < 0.99) a.pen = .marker;
                         var np: usize = 0;
                         const paths = c.poppler_annot_ink_get_ink_list(@ptrCast(annot), &np);
                         defer c.g_free(@ptrCast(paths));
@@ -289,6 +295,17 @@ pub const Document = struct {
                             try strokes.append(gpa, st);
                         }
                     },
+                    .rect, .ellipse => {
+                        var bw: f64 = 0;
+                        _ = c.poppler_annot_get_border_width(annot, &bw);
+                        a.line_width = bw;
+                        const inset = bw / 2;
+                        const st = try gpa.alloc(annotations.Point, 2);
+                        st[0] = .{ .x = @min(m.area.x1, m.area.x2) + inset, .y = h - @max(m.area.y1, m.area.y2) + inset };
+                        st[1] = .{ .x = @max(m.area.x1, m.area.x2) - inset, .y = h - @min(m.area.y1, m.area.y2) - inset };
+                        try strokes.append(gpa, st);
+                    },
+                    .line, .arrow => continue,
                     .freetext => {
                         const ft: *c.PopplerAnnotFreeText = @ptrCast(annot);
                         const x1 = @min(m.area.x1, m.area.x2);
@@ -392,7 +409,7 @@ pub const Document = struct {
             if (a.page >= self.pages.len) continue;
             const page = self.pages[a.page];
             const h = self.sizes[a.page].h;
-            const b = a.bounds();
+            const b = if (a.kind.drawing()) a.extent() else a.bounds();
             var rect = c.PopplerRectangle{ .x1 = b.x1, .y1 = h - b.y2, .x2 = b.x2, .y2 = h - b.y1 };
             const annot: *c.PopplerAnnot = switch (a.kind) {
                 .highlight, .underline, .strikeout => blk: {
@@ -414,7 +431,9 @@ pub const Document = struct {
                     } orelse continue;
                 },
                 .note => c.poppler_annot_text_new(self.doc, &rect) orelse continue,
-                .ink => c.poppler_annot_ink_new(self.doc, &rect) orelse continue,
+                .ink, .line, .arrow => c.poppler_annot_ink_new(self.doc, &rect) orelse continue,
+                .rect => c.poppler_annot_square_new(self.doc, &rect) orelse continue,
+                .ellipse => c.poppler_annot_circle_new(self.doc, &rect) orelse continue,
                 .freetext => c.poppler_annot_free_text_new(self.doc, &rect) orelse continue,
             };
             defer c.g_object_unref(annot);
@@ -437,17 +456,37 @@ pub const Document = struct {
                 defer gpa.free(z);
                 c.poppler_annot_set_contents(annot, z.ptr);
             }
+            if (a.kind.drawing()) {
+                c.poppler_annot_set_border_width(annot, a.strokeWidth());
+                if (a.pen == .marker) c.poppler_annot_markup_set_opacity(@ptrCast(annot), annotations.marker_export_opacity);
+            }
             c.poppler_page_add_annot(page, annot);
-            if (a.kind == .ink) {
-                // Poppler wants the ink list set after the annotation is on a page.
-                c.poppler_annot_set_border_width(annot, 2);
-                const paths = try gpa.alloc(?*c.PopplerPath, a.strokes.len);
+            if (a.kind == .ink or a.kind == .line or a.kind == .arrow) {
+                // Poppler wants the ink list set after the annotation is on a
+                // page. Lines are one path; arrows add the two barbs.
+                var arrow_paths: [2][]const annotations.Point = undefined;
+                var head: [3]annotations.Point = undefined;
+                const strokes: []const []const annotations.Point = switch (a.kind) {
+                    .ink => a.strokes,
+                    .line => a.strokes[0..@min(a.strokes.len, 1)],
+                    else => blk: {
+                        if (a.strokes.len == 0 or a.strokes[0].len < 2) break :blk a.strokes;
+                        const s0 = a.strokes[0];
+                        const barbs = annotations.arrowHead(s0[0], s0[1], a.strokeWidth());
+                        head = .{ barbs[0], s0[1], barbs[1] };
+                        arrow_paths = .{ s0[0..2], &head };
+                        break :blk &arrow_paths;
+                    },
+                };
+                const paths = try gpa.alloc(?*c.PopplerPath, strokes.len);
                 defer gpa.free(paths);
-                for (a.strokes, 0..) |st, k| {
-                    const pts = try gpa.alloc(c.PopplerPoint, st.len);
-                    defer gpa.free(pts);
+                @memset(paths, null);
+                for (strokes, 0..) |st, k| {
+                    // The path takes the points and frees them with g_free.
+                    const raw: ?[*]c.PopplerPoint = @ptrCast(@alignCast(c.g_malloc_n(@max(st.len, 1), @sizeOf(c.PopplerPoint))));
+                    const pts = raw orelse return error.OutOfMemory;
                     for (st, 0..) |pt, j| pts[j] = .{ .x = pt.x, .y = h - pt.y };
-                    paths[k] = c.poppler_path_new_from_array(pts.ptr, pts.len);
+                    paths[k] = c.poppler_path_new_from_array(pts, st.len);
                 }
                 defer for (paths) |path| if (path) |pp| c.poppler_path_free(pp);
                 c.poppler_annot_ink_set_ink_list(@ptrCast(annot), @ptrCast(paths.ptr), paths.len);

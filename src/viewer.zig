@@ -59,8 +59,45 @@ pub const PagePoint = struct { page: u32, x: f64, y: f64 };
 /// Selected text: a character range on one page.
 pub const Selection = struct { page: u32, anchor: u32, cursor: u32 };
 
+/// The tools of draw mode.
+pub const Tool = enum {
+    pen,
+    marker,
+    line,
+    arrow,
+    rect,
+    ellipse,
+    eraser,
+
+    pub fn label(t: Tool) []const u8 {
+        return switch (t) {
+            .pen => "Pen",
+            .marker => "Marker",
+            .line => "Line",
+            .arrow => "Arrow",
+            .rect => "Rectangle",
+            .ellipse => "Ellipse",
+            .eraser => "Eraser",
+        };
+    }
+
+    /// The kind of annotation the tool makes.
+    pub fn kind(t: Tool) annotations.Kind {
+        return switch (t) {
+            .pen, .marker, .eraser => .ink,
+            .line => .line,
+            .arrow => .arrow,
+            .rect => .rect,
+            .ellipse => .ellipse,
+        };
+    }
+};
+
 const Hint = struct { page: u32, char: u32 };
-const DragMode = enum { none, pan, select, annot, move, resize, ink };
+const DragMode = enum { none, pan, select, annot, move, resize, ink, shape, erase, reshape };
+
+/// What the event being handled says about the pointer.
+const PointerInfo = struct { pressure: f64 = 1, eraser: bool = false, shift: bool = false };
 
 pub const Listener = struct {
     ctx: ?*anyopaque = null,
@@ -171,6 +208,19 @@ pub const Viewer = struct {
     /// Text box hidden because the inline editor shows it.
     editing: ?u64 = null,
 
+    /// Draw mode: the tool and the widths chosen in this session
+    /// (0 = the width from the config file).
+    tool: Tool = .pen,
+    pen_width: f64 = 0,
+    marker_width: f64 = 0,
+    drag_gesture: ?*c.GtkGestureDrag = null,
+    /// Handle of the selected drawing being dragged, and where it is.
+    handle: usize = 0,
+    drag_pt: annotations.Point = .{ .x = 0, .y = 0 },
+    /// Last point the eraser touched, and how much it erased.
+    erase_last: annotations.Point = .{ .x = 0, .y = 0 },
+    erased: usize = 0,
+
     /// The viewer frees itself when its drawing area is finalized.
     pub fn create(gpa: std.mem.Allocator) !*Viewer {
         const self = try gpa.create(Viewer);
@@ -194,6 +244,7 @@ pub const Viewer = struct {
         c.gtk_widget_add_controller(area, motion);
 
         const drag = c.gtk_gesture_drag_new();
+        self.drag_gesture = @ptrCast(@alignCast(drag));
         gtk.connect(drag, "drag-begin", &onDragBegin, self);
         gtk.connect(drag, "drag-update", &onDragUpdate, self);
         gtk.connect(drag, "drag-end", &onDragEnd, self);
@@ -600,6 +651,139 @@ pub const Viewer = struct {
         return null;
     }
 
+    /// The handle of the selected drawing under widget point (wx, wy).
+    fn handleAt(self: *const Viewer, wx: f64, wy: f64) ?usize {
+        const id = self.selected orelse return null;
+        const a = (self.store orelse return null).get(id) orelse return null;
+        var hs: [4]annotations.Point = undefined;
+        const n = a.handles(&hs);
+        for (hs[0..n], 0..) |h, k| {
+            const w = self.toWidget(a.page, h.x, h.y);
+            if (@abs(w[0] - wx) <= 7 and @abs(w[1] - wy) <= 7) return k;
+        }
+        return null;
+    }
+
+    /// Pick a draw tool, entering draw mode.
+    pub fn setTool(self: *Viewer, t: Tool) void {
+        if (self.mode != .draw) self.setDrawMode(true);
+        if (self.mode != .draw) return;
+        self.tool = t;
+        self.cursor_name = null;
+        self.updateCursor(self.pointer_x, self.pointer_y);
+        c.gtk_widget_queue_draw(self.area);
+        self.modeChanged();
+    }
+
+    /// The width of new drawings with the current tool, in points.
+    pub fn toolWidth(self: *const Viewer) f64 {
+        if (self.tool == .marker) return if (self.marker_width > 0) self.marker_width else config.current.marker_width;
+        return if (self.pen_width > 0) self.pen_width else config.current.pen_width;
+    }
+
+    /// Make the current tool draw thicker or thinner.
+    pub fn stepToolWidth(self: *Viewer, up: bool) void {
+        const w = annotations.stepWidth(self.toolWidth(), up);
+        if (self.tool == .marker) self.marker_width = w else self.pen_width = w;
+        self.modeChanged();
+    }
+
+    /// The color of new drawings with the current tool.
+    pub fn drawColor(self: *const Viewer) u32 {
+        return annotations.penColor(if (self.tool == .marker) .marker else .pen, self.color_idx);
+    }
+
+    /// The radius of the eraser, in points.
+    fn eraserRadius(self: *const Viewer) f64 {
+        return @max(2.5, 8 / self.scale);
+    }
+
+    fn pointerInfo(self: *const Viewer) PointerInfo {
+        var info: PointerInfo = .{};
+        const ctl: *c.GtkEventController = @ptrCast(@alignCast(self.drag_gesture orelse return info));
+        info.shift = c.gtk_event_controller_get_current_event_state(ctl) & c.GDK_SHIFT_MASK != 0;
+        const ev = c.gtk_event_controller_get_current_event(ctl) orelse return info;
+        var v: f64 = 0;
+        if (config.current.pressure and c.gdk_event_get_axis(ev, c.GDK_AXIS_PRESSURE, &v) != 0)
+            info.pressure = std.math.clamp(0.25 + 1.5 * v, 0.25, 1.75);
+        if (c.gdk_event_get_device_tool(ev)) |t| info.eraser = c.gdk_device_tool_get_tool_type(t) == c.GDK_DEVICE_TOOL_TYPE_ERASER;
+        return info;
+    }
+
+    /// Remove the freehand strokes and shapes within the eraser of (x, y).
+    fn eraseAt(self: *Viewer, page: u32, x: f64, y: f64) void {
+        const store = self.store orelse return;
+        const r = self.eraserRadius();
+        var ids: std.ArrayList(u64) = .empty;
+        defer ids.deinit(self.gpa);
+        for (store.items.items) |a| {
+            if (a.page == page and a.kind.drawing() and a.strokeNear(x, y, r) != null) ids.append(self.gpa, a.id) catch return;
+        }
+        for (ids.items) |id| {
+            const a = store.get(id) orelse continue;
+            if (a.kind == .ink and a.strokes.len > 1) {
+                var kept: std.ArrayList([]const annotations.Point) = .empty;
+                defer kept.deinit(self.gpa);
+                for (a.strokes) |st| {
+                    var one = a.*;
+                    one.strokes = &.{st};
+                    if (one.strokeNear(x, y, r) == null) kept.append(self.gpa, st) catch return;
+                }
+                if (kept.items.len > 0) {
+                    var updated = a.*;
+                    updated.strokes = kept.items;
+                    store.update(id, updated) catch return;
+                    self.erased += 1;
+                    continue;
+                }
+            }
+            store.remove(id) catch return;
+            self.erased += 1;
+        }
+        if (ids.items.len > 0) {
+            self.annotsChanged();
+            self.notifyAnnots();
+        }
+    }
+
+    /// Erase along the segment from the last eraser point to (x, y).
+    fn eraseTo(self: *Viewer, page: u32, x: f64, y: f64) void {
+        const l = self.erase_last;
+        const d = @sqrt((x - l.x) * (x - l.x) + (y - l.y) * (y - l.y));
+        const step = self.eraserRadius() / 2;
+        const n: usize = @intFromFloat(@min(200, @ceil(d / step)));
+        for (1..n + 1) |k| {
+            const t = @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(n));
+            self.eraseAt(page, l.x + (x - l.x) * t, l.y + (y - l.y) * t);
+        }
+        self.erase_last = .{ .x = x, .y = y };
+    }
+
+    /// The point on page of widget point (wx, wy), kept on the page.
+    fn clampedPoint(self: *const Viewer, page: u32, wx: f64, wy: f64) annotations.Point {
+        const pt = self.pointOnPage(page, wx, wy);
+        const size = self.lay.?.sizes[page];
+        return .{ .x = std.math.clamp(pt[0], 0, size.w), .y = std.math.clamp(pt[1], 0, size.h) };
+    }
+
+    /// The annotation being drawn, for showing it before it is stored.
+    fn liveAnnot(self: *const Viewer, page: usize, buf: *[1][]const annotations.Point) ?annotations.Annot {
+        if (self.stroke_page != page or self.stroke.items.len == 0) return null;
+        switch (self.drag_mode) {
+            .ink, .shape => {},
+            else => return null,
+        }
+        buf[0] = self.stroke.items;
+        return .{
+            .kind = if (self.drag_mode == .ink) .ink else self.tool.kind(),
+            .page = self.stroke_page,
+            .color = self.drawColor(),
+            .pen = if (self.tool == .marker) .marker else .pen,
+            .line_width = self.toolWidth(),
+            .strokes = buf,
+        };
+    }
+
     pub fn revealAnnot(self: *Viewer, id: u64) void {
         const a = (self.store orelse return).get(id) orelse return;
         self.revealRect(a.page, a.bounds());
@@ -624,7 +808,8 @@ pub const Viewer = struct {
 
     fn updateCursor(self: *Viewer, x: f64, y: f64) void {
         if (self.drag_mode != .none) return;
-        if (self.mode == .draw) return self.setCursor("crosshair");
+        if (self.mode == .draw) return self.setCursor(if (self.tool == .eraser) "none" else "crosshair");
+        if (self.handleAt(x, y) != null) return self.setCursor("crosshair");
         const pp = self.pageAtPoint(x, y) orelse return self.setCursor(null);
         if (self.resizeHandle(pp, x) != null) return self.setCursor("ew-resize");
         if (self.annotAt(pp)) |id| {
@@ -806,27 +991,65 @@ pub const Viewer = struct {
         return id;
     }
 
-    /// Store the finished stroke, extending this session's ink annotation
-    /// when it is on the same page and has the same color.
+    /// Store the finished stroke, smoothed, extending this session's
+    /// freehand drawing when it is on the same page with the same pen.
     fn finishStroke(self: *Viewer) void {
         defer self.stroke.clearRetainingCapacity();
-        if (self.stroke.items.len < 2) return;
+        if (self.stroke.items.len == 0) return;
         const store = self.store orelse return;
-        const color = annotations.colorFor(.ink, self.color_idx);
+        const passes: usize = @intFromFloat(@round(config.current.smoothing));
+        const pts = annotations.smooth(self.gpa, self.stroke.items, passes) catch return;
+        defer self.gpa.free(pts);
+        const color = self.drawColor();
+        const pen: annotations.Pen = if (self.tool == .marker) .marker else .pen;
+        const width = self.toolWidth();
         var strokes: std.ArrayList([]const annotations.Point) = .empty;
         defer strokes.deinit(self.gpa);
-        if (self.ink_id) |id| if (store.get(id)) |a| if (a.page == self.stroke_page and a.color == color) {
+        if (self.ink_id) |id| if (store.get(id)) |a| if (a.page == self.stroke_page and a.color == color and a.pen == pen and a.strokeWidth() == width) {
             strokes.appendSlice(self.gpa, a.strokes) catch return;
-            strokes.append(self.gpa, self.stroke.items) catch return;
+            strokes.append(self.gpa, pts) catch return;
             var updated = a.*;
             updated.strokes = strokes.items;
             store.update(id, updated) catch return;
             self.notifyAnnots();
             return;
         };
-        strokes.append(self.gpa, self.stroke.items) catch return;
-        self.ink_id = store.add(.{ .kind = .ink, .page = self.stroke_page, .color = color, .strokes = strokes.items }) catch return;
+        strokes.append(self.gpa, pts) catch return;
+        self.ink_id = store.add(.{ .kind = .ink, .page = self.stroke_page, .color = color, .pen = pen, .line_width = width, .strokes = strokes.items }) catch return;
         self.notifyAnnots();
+    }
+
+    /// Store the finished line, arrow, rectangle or ellipse.
+    fn finishShape(self: *Viewer) void {
+        defer self.stroke.clearRetainingCapacity();
+        if (self.stroke.items.len < 2) return;
+        const store = self.store orelse return;
+        const p0 = self.stroke.items[0];
+        const p1 = self.stroke.items[1];
+        if (@abs(p1.x - p0.x) + @abs(p1.y - p0.y) < 1) return;
+        const pts = [2]annotations.Point{ .{ .x = p0.x, .y = p0.y }, .{ .x = p1.x, .y = p1.y } };
+        const strokes = [1][]const annotations.Point{&pts};
+        _ = store.add(.{ .kind = self.tool.kind(), .page = self.stroke_page, .color = self.drawColor(), .line_width = self.toolWidth(), .strokes = &strokes }) catch return;
+        self.notifyAnnots();
+    }
+
+    /// The end of a shape at p from start, with Shift keeping lines at
+    /// multiples of 45 degrees and boxes square.
+    fn constrain(self: *const Viewer, start: annotations.Point, p: annotations.Point) annotations.Point {
+        const dx = p.x - start.x;
+        const dy = p.y - start.y;
+        switch (self.tool) {
+            .line, .arrow => {
+                const len = @sqrt(dx * dx + dy * dy);
+                const step = std.math.pi / 4.0;
+                const ang = @round(std.math.atan2(dy, dx) / step) * step;
+                return .{ .x = start.x + len * @cos(ang), .y = start.y + len * @sin(ang) };
+            },
+            else => {
+                const m = @max(@abs(dx), @abs(dy));
+                return .{ .x = start.x + std.math.copysign(m, dx), .y = start.y + std.math.copysign(m, dy) };
+            },
+        }
     }
 
     fn drawAnnots(self: *Viewer, cr: *c.cairo_t, page: usize, left: f64, top: f64, layer: Layer) void {
@@ -841,6 +1064,9 @@ pub const Viewer = struct {
                 a.width = self.resize_w;
                 freetext.fit(&a, &buf, a.rects[0].x1, a.rects[0].y1);
             }
+            const reshaped = if (dragged and self.drag_mode == .reshape) a.reshape(self.gpa, self.handle, self.drag_pt.x, self.drag_pt.y) catch null else null;
+            defer if (reshaped) |r| r.free(self.gpa);
+            if (reshaped) |r| a = r;
             c.cairo_save(cr);
             defer c.cairo_restore(cr);
             if (dragged and self.drag_mode == .move) c.cairo_translate(cr, self.drag_dx * s, self.drag_dy * s);
@@ -853,8 +1079,9 @@ pub const Viewer = struct {
                 .highlight, .underline, .strikeout => for (a.rects) |r| {
                     roundedRect(cr, left + r.x1 * s - 2, top + r.y1 * s - 1.5, (r.x2 - r.x1) * s + 4, (r.y2 - r.y1) * s + 3, 3);
                 },
-                .note, .ink => {
-                    const b = a.bounds();
+                .line, .arrow => {},
+                .note, .ink, .rect, .ellipse => {
+                    const b = if (a.kind == .note) a.bounds() else a.extent();
                     const pad: f64 = 4;
                     const extra = if (a.kind == .note) @max(0, 12 - annotations.note_size * s) else 0;
                     roundedRect(cr, left + b.x1 * s - pad, top + b.y1 * s - pad, (b.x2 - b.x1) * s + 2 * pad + extra, (b.y2 - b.y1) * s + 2 * pad + extra, 4);
@@ -875,6 +1102,20 @@ pub const Viewer = struct {
             c.cairo_set_source_rgba(cr, self.accent[0], self.accent[1], self.accent[2], 0.95);
             c.cairo_stroke(cr);
             c.cairo_restore(cr);
+            // Handles that resize a drawing.
+            var hs: [4]annotations.Point = undefined;
+            const n = a.handles(&hs);
+            for (hs[0..n]) |h| {
+                c.cairo_new_sub_path(cr);
+                c.cairo_arc(cr, left + h.x * s, top + h.y * s, 4.5, 0, 2 * std.math.pi);
+            }
+            if (n > 0) {
+                c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
+                c.cairo_fill_preserve(cr);
+                c.cairo_set_line_width(cr, 1.5);
+                c.cairo_set_source_rgba(cr, self.accent[0], self.accent[1], self.accent[2], 1);
+                c.cairo_stroke(cr);
+            }
         }
     }
 
@@ -1050,6 +1291,9 @@ pub const Viewer = struct {
             const page_box = [4]f64{ x0, y0, w, h };
             canvas.shadow(sn, x0, y0, w, h, self.dark);
 
+            var live_buf: [1][]const annotations.Point = undefined;
+            const live = self.liveAnnot(i, &live_buf);
+
             // Highlights multiply with the page so text stays crisp.
             const marks = if (self.recolor) null else self.overlayBounds(i, left, top, page_box, .multiply);
             canvas.pushClip(sn, x0, y0, w, h);
@@ -1059,6 +1303,7 @@ pub const Viewer = struct {
                 c.gtk_snapshot_pop(sn);
                 if (canvas.intersect(m, view)) |v| if (canvas.cairo(sn, v[0], v[1], v[2], v[3])) |cr| {
                     self.drawAnnots(cr, i, left, top, .multiply);
+                    if (live) |a| drawAnnot(cr, a, left, top, s, false, .multiply);
                     c.cairo_destroy(cr);
                 };
                 c.gtk_snapshot_pop(sn);
@@ -1073,10 +1318,25 @@ pub const Viewer = struct {
             self.drawMatches(cr, i, left, top);
             self.drawSelection(cr, i, left, top);
             self.drawHints(cr, i, left, top);
-            if (self.drag_mode == .ink and self.stroke_page == i)
-                drawStroke(cr, self.stroke.items, left, top, s, annotations.colorFor(.ink, self.color_idx));
+            if (live) |a| drawAnnot(cr, a, left, top, s, self.recolor, .normal);
+            self.drawEraser(cr, i);
         }
         self.drawScrollbar(sn, lay);
+    }
+
+    /// The ring of the eraser under the pointer.
+    fn drawEraser(self: *const Viewer, cr: *c.cairo_t, page: usize) void {
+        if (self.mode != .draw or self.tool != .eraser) return;
+        const pp = self.pageAtPoint(self.pointer_x, self.pointer_y) orelse return;
+        if (pp.page != page) return;
+        const r = self.eraserRadius() * self.scale;
+        c.cairo_new_sub_path(cr);
+        c.cairo_arc(cr, self.pointer_x, self.pointer_y, r, 0, 2 * std.math.pi);
+        c.cairo_set_source_rgba(cr, 1, 1, 1, 0.35);
+        c.cairo_fill_preserve(cr);
+        c.cairo_set_line_width(cr, 1.5);
+        c.cairo_set_source_rgba(cr, 0.1, 0.1, 0.1, 0.8);
+        c.cairo_stroke(cr);
     }
 
     fn drawPaper(self: *const Viewer, sn: *c.GtkSnapshot, i: usize, box: [4]f64) void {
@@ -1100,21 +1360,24 @@ pub const Viewer = struct {
         var b: canvas.Bounds = .{};
         if (self.store) |store| for (store.items.items) |a| {
             if (a.page != page or self.editing == a.id) continue;
-            const day_mark = a.kind == .highlight and !self.recolor;
+            const day_mark = a.multiplies() and !self.recolor;
             switch (layer) {
                 .multiply => if (!day_mark) continue,
                 .normal => if (day_mark and a.contents.len == 0 and self.selected != a.id) continue,
             }
-            if (self.drag_id == a.id and (self.drag_mode == .move or self.drag_mode == .resize)) return whole;
-            const r = a.bounds();
+            if (self.drag_id == a.id and (self.drag_mode == .move or self.drag_mode == .resize or self.drag_mode == .reshape)) return whole;
+            const r = a.extent();
             b.add(left + r.x1 * s, top + r.y1 * s, left + r.x2 * s, top + r.y2 * s);
             // Note icons keep a minimum size on screen.
             if (a.kind == .note) b.add(left + r.x1 * s, top + r.y1 * s, left + r.x1 * s + 14, top + r.y1 * s + 15);
         };
+        const live_here = self.stroke_page == page and (self.drag_mode == .ink or self.drag_mode == .shape);
+        if (layer == .multiply and live_here and self.tool == .marker) return whole;
         if (layer == .normal) {
+            if (live_here) return whole;
+            if (self.mode == .draw and self.tool == .eraser) if (self.pageAtPoint(self.pointer_x, self.pointer_y)) |pp| if (pp.page == page) return whole;
             for (self.matches.items) |m| if (m.page == page) b.add(left + m.x1 * s, top + m.y1 * s, left + m.x2 * s, top + m.y2 * s);
             if (self.sel) |sel| if (sel.page == page) return whole;
-            if (self.drag_mode == .ink and self.stroke_page == page) return whole;
             if (self.mode == .hint) for (self.hints.items) |h| if (h.page == page) return whole;
         }
         return b.get(pad);
@@ -1378,6 +1641,7 @@ pub const Viewer = struct {
         self.pointer_x = x;
         self.pointer_y = y;
         self.updateCursor(x, y);
+        if (self.mode == .draw and self.tool == .eraser) c.gtk_widget_queue_draw(self.area);
     }
 
     /// A primary-button drag pans, selects text, or draws ink,
@@ -1395,10 +1659,32 @@ pub const Viewer = struct {
         if (self.mode == .hint) self.cancelMode();
         const pp = self.pageAtPoint(sx, sy) orelse return;
         if (self.mode == .draw) {
-            self.drag_mode = .ink;
+            const info = self.pointerInfo();
             self.stroke_page = pp.page;
             self.stroke.clearRetainingCapacity();
-            self.stroke.append(self.gpa, .{ .x = pp.x, .y = pp.y }) catch {};
+            if (self.tool == .eraser or info.eraser) {
+                self.drag_mode = .erase;
+                self.erased = 0;
+                self.erase_last = .{ .x = pp.x, .y = pp.y };
+                if (self.store) |st| st.beginGroup();
+                self.eraseAt(pp.page, pp.x, pp.y);
+                return;
+            }
+            const start = annotations.Point{ .x = pp.x, .y = pp.y, .p = info.pressure };
+            self.drag_mode = if (self.tool == .pen or self.tool == .marker) .ink else .shape;
+            self.stroke.append(self.gpa, start) catch {};
+            if (self.drag_mode == .shape) self.stroke.append(self.gpa, start) catch {};
+            return;
+        }
+        if (self.handleAt(sx, sy)) |k| {
+            const a = self.store.?.get(self.selected.?).?;
+            var hs: [4]annotations.Point = undefined;
+            _ = a.handles(&hs);
+            self.drag_mode = .reshape;
+            self.drag_id = a.id;
+            self.drag_page = a.page;
+            self.handle = k;
+            self.drag_pt = hs[k];
             return;
         }
         if (self.resizeHandle(pp, sx)) |id| {
@@ -1458,12 +1744,26 @@ pub const Viewer = struct {
                 c.gtk_widget_queue_draw(self.area);
             },
             .ink => {
-                const pt = self.pointOnPage(self.stroke_page, self.drag_sx + ox, self.drag_sy + oy);
-                const size = self.lay.?.sizes[self.stroke_page];
-                self.stroke.append(self.gpa, .{
-                    .x = std.math.clamp(pt[0], 0, size.w),
-                    .y = std.math.clamp(pt[1], 0, size.h),
-                }) catch {};
+                var pt = self.clampedPoint(self.stroke_page, self.drag_sx + ox, self.drag_sy + oy);
+                pt.p = self.pointerInfo().pressure;
+                self.stroke.append(self.gpa, pt) catch {};
+                c.gtk_widget_queue_draw(self.area);
+            },
+            .shape => if (self.stroke.items.len >= 2) {
+                const pt = self.clampedPoint(self.stroke_page, self.drag_sx + ox, self.drag_sy + oy);
+                const start = self.stroke.items[0];
+                self.stroke.items[1] = if (self.pointerInfo().shift) self.constrain(start, pt) else pt;
+                c.gtk_widget_queue_draw(self.area);
+            },
+            .erase => {
+                const pt = self.clampedPoint(self.stroke_page, self.drag_sx + ox, self.drag_sy + oy);
+                self.pointer_x = self.drag_sx + ox;
+                self.pointer_y = self.drag_sy + oy;
+                self.eraseTo(self.stroke_page, pt.x, pt.y);
+                c.gtk_widget_queue_draw(self.area);
+            },
+            .reshape => {
+                self.drag_pt = self.clampedPoint(self.drag_page, self.drag_sx + ox, self.drag_sy + oy);
                 c.gtk_widget_queue_draw(self.area);
             },
         }
@@ -1494,17 +1794,30 @@ pub const Viewer = struct {
                 self.selectAnnot(self.drag_id);
                 if (self.listener.annot_clicked) |f| f(self.listener.ctx, self.drag_id, wx, wy);
             },
-            .move => {
-                self.commitDrag(false);
-                self.selectAnnot(self.drag_id);
-            },
-            .resize => {
-                self.commitDrag(true);
-                self.selectAnnot(self.drag_id);
+            .move, .resize => {
+                const id = self.drag_id;
+                self.commitDrag(mode == .resize);
+                self.selectAnnot(id);
             },
             .ink => {
                 self.finishStroke();
                 c.gtk_widget_queue_draw(self.area);
+            },
+            .shape => {
+                self.finishShape();
+                c.gtk_widget_queue_draw(self.area);
+            },
+            .erase => if (self.store) |st| st.endGroup(),
+            .reshape => {
+                const id = self.drag_id;
+                self.drag_id = 0;
+                if (moved) if (self.store) |st| if (st.get(id)) |a| {
+                    const re = a.reshape(self.gpa, self.handle, self.drag_pt.x, self.drag_pt.y) catch return;
+                    defer re.free(self.gpa);
+                    st.update(id, re) catch return;
+                    self.notifyAnnots();
+                };
+                self.selectAnnot(id);
             },
         }
     }
@@ -1596,13 +1909,14 @@ pub fn setRgb(cr: *c.cairo_t, color: u32, alpha: f64) void {
 }
 
 /// Draw the part of an annotation that belongs to layer. Day highlights
-/// go in the multiply layer, whose drawing the caller multiplies with
-/// the page so text stays crisp; night pages are dark, so night
-/// highlights are blended normally.
+/// and markers go in the multiply layer, whose drawing the caller
+/// multiplies with the page so text stays crisp; night pages are dark,
+/// so night highlights are blended normally.
 pub fn drawAnnot(cr: *c.cairo_t, a: annotations.Annot, left: f64, top: f64, s: f64, night: bool, layer: Layer) void {
-    const day_mark = a.kind == .highlight and !night;
+    const day_mark = a.multiplies() and !night;
     if (layer == .multiply) {
         if (!day_mark) return;
+        if (a.kind == .ink) return drawInk(cr, a, left, top, s, config.current.highlight_opacity);
         setRgb(cr, a.color, config.current.highlight_opacity);
         for (a.rects) |r| c.cairo_rectangle(cr, left + r.x1 * s, top + r.y1 * s, (r.x2 - r.x1) * s, (r.y2 - r.y1) * s);
         c.cairo_fill(cr);
@@ -1628,7 +1942,8 @@ pub fn drawAnnot(cr: *c.cairo_t, a: annotations.Annot, left: f64, top: f64, s: f
             const r = a.rects[0];
             drawNoteIcon(cr, left + r.x1 * s, top + r.y1 * s, @max(12, annotations.note_size * s), a.color);
         },
-        .ink => for (a.strokes) |st| drawStroke(cr, st, left, top, s, a.color),
+        .ink => if (a.pen == .pen) drawInk(cr, a, left, top, s, 0.95) else if (night) drawInk(cr, a, left, top, s, config.current.night_highlight_opacity),
+        .line, .arrow, .rect, .ellipse => drawShape(cr, a, left, top, s),
         .freetext => freetext.draw(cr, a, left, top, s, night),
     }
     if (a.contents.len > 0 and a.kind != .note and a.kind != .freetext) {
@@ -1642,16 +1957,84 @@ pub fn drawAnnot(cr: *c.cairo_t, a: annotations.Annot, left: f64, top: f64, s: f
     }
 }
 
-fn drawStroke(cr: *c.cairo_t, pts: []const annotations.Point, left: f64, top: f64, s: f64, color: u32) void {
-    if (pts.len == 0) return;
-    setRgb(cr, color, 0.95);
-    c.cairo_set_line_width(cr, @max(1.0, 2 * s));
+/// Freehand strokes, painted at alpha as one layer so overlaps do not
+/// darken.
+fn drawInk(cr: *c.cairo_t, a: annotations.Annot, left: f64, top: f64, s: f64, alpha: f64) void {
+    c.cairo_push_group(cr);
+    setRgb(cr, a.color, 1);
     c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
     c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
-    c.cairo_move_to(cr, left + pts[0].x * s, top + pts[0].y * s);
-    if (pts.len == 1) c.cairo_rel_line_to(cr, 0.1, 0);
-    for (pts[1..]) |p| c.cairo_line_to(cr, left + p.x * s, top + p.y * s);
+    const w = a.strokeWidth() * s;
+    for (a.strokes) |st| drawStroke(cr, st, left, top, s, w);
+    c.cairo_pop_group_to_source(cr);
+    c.cairo_paint_with_alpha(cr, alpha);
+}
+
+/// One stroke of width w pixels at scale s; pen pressure varies the
+/// width along the way.
+fn drawStroke(cr: *c.cairo_t, pts: []const annotations.Point, left: f64, top: f64, s: f64, w: f64) void {
+    if (pts.len == 0) return;
+    var even = true;
+    for (pts) |p| {
+        if (p.p != 1) even = false;
+    }
+    if (even or pts.len == 1) {
+        c.cairo_set_line_width(cr, @max(0.75, w * pts[0].p));
+        c.cairo_move_to(cr, left + pts[0].x * s, top + pts[0].y * s);
+        if (pts.len == 1) c.cairo_rel_line_to(cr, 0.01, 0);
+        for (pts[1..]) |p| c.cairo_line_to(cr, left + p.x * s, top + p.y * s);
+        c.cairo_stroke(cr);
+        return;
+    }
+    for (pts[0 .. pts.len - 1], pts[1..]) |p0, p1| {
+        c.cairo_set_line_width(cr, @max(0.75, w * (p0.p + p1.p) / 2));
+        c.cairo_move_to(cr, left + p0.x * s, top + p0.y * s);
+        c.cairo_line_to(cr, left + p1.x * s, top + p1.y * s);
+        c.cairo_stroke(cr);
+    }
+}
+
+/// A line, arrow, rectangle or ellipse.
+fn drawShape(cr: *c.cairo_t, a: annotations.Annot, left: f64, top: f64, s: f64) void {
+    if (a.strokes.len == 0 or a.strokes[0].len < 2) return;
+    const p0 = a.strokes[0][0];
+    const p1 = a.strokes[0][1];
+    const x0 = left + p0.x * s;
+    const y0 = top + p0.y * s;
+    const x1 = left + p1.x * s;
+    const y1 = top + p1.y * s;
+    c.cairo_push_group(cr);
+    setRgb(cr, a.color, 1);
+    c.cairo_set_line_width(cr, @max(0.75, a.strokeWidth() * s));
+    c.cairo_set_line_cap(cr, c.CAIRO_LINE_CAP_ROUND);
+    c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
+    switch (a.kind) {
+        .line, .arrow => {
+            c.cairo_move_to(cr, x0, y0);
+            c.cairo_line_to(cr, x1, y1);
+            if (a.kind == .arrow) {
+                const h = annotations.arrowHead(p0, p1, a.strokeWidth());
+                c.cairo_move_to(cr, left + h[0].x * s, top + h[0].y * s);
+                c.cairo_line_to(cr, x1, y1);
+                c.cairo_line_to(cr, left + h[1].x * s, top + h[1].y * s);
+            }
+        },
+        .rect => c.cairo_rectangle(cr, @min(x0, x1), @min(y0, y1), @abs(x1 - x0), @abs(y1 - y0)),
+        else => {
+            const rx = @abs(x1 - x0) / 2;
+            const ry = @abs(y1 - y0) / 2;
+            if (rx > 0.01 and ry > 0.01) {
+                c.cairo_save(cr);
+                c.cairo_translate(cr, (x0 + x1) / 2, (y0 + y1) / 2);
+                c.cairo_scale(cr, rx, ry);
+                c.cairo_arc(cr, 0, 0, 1, 0, 2 * std.math.pi);
+                c.cairo_restore(cr);
+            }
+        },
+    }
     c.cairo_stroke(cr);
+    c.cairo_pop_group_to_source(cr);
+    c.cairo_paint_with_alpha(cr, 0.95);
 }
 
 fn drawNoteIcon(cr: *c.cairo_t, x: f64, y: f64, size: f64, color: u32) void {

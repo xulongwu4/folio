@@ -71,9 +71,19 @@ pub const Config = struct {
     text_color: u32 = annotations.text_black,
     text_box: annotations.Box = .none,
 
-    // [keys] and [visual-keys]
+    // [draw]
+    /// Widths of new pen strokes and shapes, and of marker strokes, in points.
+    pen_width: f64 = 2,
+    marker_width: f64 = 12,
+    /// Passes of smoothing applied to freehand strokes.
+    smoothing: f64 = 2,
+    /// Vary the width of freehand strokes with the pressure of a tablet pen.
+    pressure: bool = true,
+
+    // [keys], [visual-keys] and [draw-keys]
     normal_keys: []const keymap.NormalBinding = keymap.default_normal,
     visual_keys: []const keymap.VisualBinding = keymap.default_visual,
+    draw_keys: []const keymap.DrawBinding = keymap.default_draw,
 };
 
 /// The config in use; app.zig replaces it when the file changes.
@@ -92,7 +102,7 @@ pub const Loaded = struct {
     }
 };
 
-const Section = enum { none, view, colors, night, annotations, text, keys, visual_keys, unknown };
+const Section = enum { none, view, colors, night, annotations, text, draw, keys, visual_keys, draw_keys, unknown };
 
 const Parser = struct {
     arena: Allocator,
@@ -104,6 +114,8 @@ const Parser = struct {
     visual: std.ArrayList(UserBinding(keymap.VisualId)) = .empty,
     normal_set: std.EnumSet(keymap.Id) = .empty,
     visual_set: std.EnumSet(keymap.VisualId) = .empty,
+    draws: std.ArrayList(UserBinding(keymap.DrawId)) = .empty,
+    draw_set: std.EnumSet(keymap.DrawId) = .empty,
 
     fn warn(self: *Parser, comptime fmt: []const u8, args: anytype) void {
         const msg = std.fmt.allocPrint(self.arena, fmt, args) catch return;
@@ -355,6 +367,18 @@ fn textSection(p: *Parser, key: []const u8, val: []const u8) void {
     unknownKey(p, key);
 }
 
+fn drawSection(p: *Parser, key: []const u8, val: []const u8) void {
+    const cfg = &p.cfg;
+    if (eql(key, "pen-width")) return setNum(p, key, val, &cfg.pen_width, 0.25, 50);
+    if (eql(key, "marker-width")) return setNum(p, key, val, &cfg.marker_width, 1, 80);
+    if (eql(key, "smoothing")) return setNum(p, key, val, &cfg.smoothing, 0, 6);
+    if (eql(key, "pressure")) {
+        cfg.pressure = parseBool(val) orelse return p.warn("{s}: expected true or false", .{key});
+        return;
+    }
+    unknownKey(p, key);
+}
+
 fn keysLine(comptime I: type, p: *Parser, key: []const u8, val: []const u8, list: *std.ArrayList(UserBinding(I)), set: *std.EnumSet(I), single: bool) void {
     const id = keymap.parseId(I, key) orelse return p.warn("unknown action \"{s}\"", .{key});
     if (set.contains(id)) p.warn("{s} is set twice; the last line wins", .{key});
@@ -375,7 +399,7 @@ fn keysLine(comptime I: type, p: *Parser, key: []const u8, val: []const u8, list
             continue;
         };
         if (single and seq.len != 1) {
-            p.warn("{s}: \"{s}\" must be a single key in visual mode", .{ key, tok });
+            p.warn("{s}: \"{s}\" must be a single key", .{ key, tok });
             continue;
         }
         const k0 = seq.keys[0];
@@ -493,12 +517,15 @@ pub fn parse(gpa: Allocator, src: []const u8) Allocator.Error!Loaded {
             .annotations => annots(&p, k, val),
             .text => textSection(&p, k, val),
             .keys => keysLine(keymap.Id, &p, k, val, &p.normal, &p.normal_set, false),
+            .draw => drawSection(&p, k, val),
             .visual_keys => keysLine(keymap.VisualId, &p, k, val, &p.visual, &p.visual_set, true),
+            .draw_keys => keysLine(keymap.DrawId, &p, k, val, &p.draws, &p.draw_set, true),
         }
     }
     p.line = 0;
     if (p.normal.items.len > 0 or p.normal_set.count() > 0) p.cfg.normal_keys = merge(keymap.Id, &p, keymap.default_normal, p.normal.items, p.normal_set);
     if (p.visual.items.len > 0 or p.visual_set.count() > 0) p.cfg.visual_keys = merge(keymap.VisualId, &p, keymap.default_visual, p.visual.items, p.visual_set);
+    if (p.draws.items.len > 0 or p.draw_set.count() > 0) p.cfg.draw_keys = merge(keymap.DrawId, &p, keymap.default_draw, p.draws.items, p.draw_set);
     return .{ .arena = arena, .config = p.cfg, .diags = p.diags.items };
 }
 
@@ -589,6 +616,13 @@ fn writeTemplate(w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.writeAll("# color: black, a palette color name or #rrggbb.\n# color = black\n");
     try w.writeAll("# box: none, filled or bordered.\n# box = none\n");
 
+    try w.writeAll("\n[draw]\n# Freehand drawing and shapes (D). Widths are in points.\n");
+    try w.print("# pen-width = {d}\n# marker-width = {d}\n", .{ d.pen_width, d.marker_width });
+    try w.writeAll("# Passes of smoothing for freehand strokes, 0 to 6.\n");
+    try w.print("# smoothing = {d}\n", .{d.smoothing});
+    try w.writeAll("# Vary the width of freehand strokes with tablet pen pressure.\n");
+    try w.print("# pressure = {s}\n", .{if (d.pressure) "true" else "false"});
+
     try w.writeAll(
         \\
         \\[keys]
@@ -609,6 +643,11 @@ fn writeTemplate(w: *std.Io.Writer) std.Io.Writer.Error!void {
     for (std.meta.tags(keymap.VisualId)) |id| {
         var nb: [32]u8 = undefined;
         try w.print("# {s} = {s}\n", .{ keymap.idName(id, &nb), keymap.defaultVisualKeys(id) });
+    }
+    try w.writeAll("\n[draw-keys]\n# Single keys of draw mode (D). Other keys keep their normal meaning.\n");
+    for (std.meta.tags(keymap.DrawId)) |id| {
+        var nb: [32]u8 = undefined;
+        try w.print("# {s} = {s}\n", .{ keymap.idName(id, &nb), keymap.defaultDrawKeys(id) });
     }
 }
 
@@ -652,6 +691,7 @@ test "the template parses back to the defaults" {
     try testing.expectEqual(d.text_color, cfg.text_color);
     try expectSameBindings(keymap.Id, keymap.default_normal, cfg.normal_keys);
     try expectSameBindings(keymap.VisualId, keymap.default_visual, cfg.visual_keys);
+    try expectSameBindings(keymap.DrawId, keymap.default_draw, cfg.draw_keys);
 }
 
 test "settings, errors and key bindings" {

@@ -16,7 +16,7 @@ A keyboard-driven PDF reader written in Zig, on GTK4, libadwaita and Poppler.
 - Page thumbnails in the sidebar and in a full-window overview grid, and a
   thumbnailer so file managers can show PDF previews.
 - Tabs, and vim-style split panes inside each tab. See [Tabs and panes](#tabs-and-panes).
-- Annotations: highlight, underline, strike out, sticky notes, text boxes and freehand ink, in six colors, with undo and redo. See [Annotations](#annotations).
+- Annotations: highlight, underline, strike out, sticky notes, text boxes, freehand pen and marker, lines, arrows, rectangles and ellipses, in six colors, with undo and redo. See [Annotations](#annotations).
 - Night mode that recolors pages to light ink on dark paper and keeps images readable.
   The recoloring is a GPU color transform, so it switches on at once without
   rendering pages again.
@@ -126,7 +126,8 @@ pill and the tab's tooltip then show the page, zoom and search status.
 ## Annotations
 
 Folio supports highlights, underlines, strike-outs, sticky notes, text boxes
-(free text) and freehand ink.
+(free text), and drawings: freehand pen and marker strokes, lines, arrows,
+rectangles and ellipses.
 
 Folio saves annotations automatically to a sidecar file in
 ~/.local/state/folio/annotations/, so the PDF stays unchanged until you
@@ -157,7 +158,7 @@ appears next to the selection.
 | v | Select text by word labels |
 | c | Add a sticky note at a labeled word (right-click also adds one) |
 | T | Add a text box at a labeled word |
-| D | Draw freehand; Esc or D again ends drawing |
+| D | Draw mode; see [Drawing](#drawing) |
 | 1 to 6 | Pick a color, or recolor the selected annotation |
 | e | Edit the note of the selected annotation |
 | d, Delete | Delete the selected annotation |
@@ -167,6 +168,42 @@ appears next to the selection.
 | Ctrl-s | Save the annotations into the PDF |
 
 Click an annotation to select it. In the note editor, Ctrl-Enter saves and Esc cancels.
+
+### Drawing
+
+Press D to enter draw mode. A toolbar at the top of the pane shows the
+tool, the colors and the line width; click it or use the keys below. Drag
+on the page to draw. Esc, D or Done ends draw mode. Other keys keep their
+normal meaning, so you can scroll and zoom while drawing.
+
+| Keys | Tool or action |
+| --- | --- |
+| p | Pen: freehand strokes |
+| m | Marker: wide strokes that tint the page like a highlighter |
+| l | Line |
+| a | Arrow |
+| r | Rectangle |
+| o | Ellipse |
+| e | Eraser: removes the strokes and shapes it touches |
+| [ / ] | Thinner / thicker line |
+| 1 to 6 | Color |
+| Shift while dragging | Straight lines at 45° steps; squares and circles |
+| u, Ctrl-r | Undo and redo; an eraser drag is one step |
+| Esc | Leave draw mode |
+
+Freehand strokes are smoothed, and their width follows the pressure of a
+tablet pen. The eraser end of a tablet pen erases. Strokes drawn one after
+another with the same tool, color and width form one annotation.
+
+Click a drawing to select it. Drag it to move it, drag a handle to resize
+or reshape it, press 1 to 6 to recolor it and [ or ] to change its width.
+H J K L nudge it.
+
+When you save into the PDF, pen and marker strokes, lines and arrows become
+ink annotations (the marker at 45% opacity), rectangles become square
+annotations and ellipses circle annotations. Other viewers show them; lines
+and arrows come back as freehand strokes when Folio imports them, and
+pressure widths become an even width.
 
 ### Text boxes
 
@@ -226,7 +263,8 @@ line number, and the rest of the file still applies.
 | `[night]` | night mode at start (remember, on, off), paper and ink colors, highlight opacity |
 | `[annotations]` | the six palette colors, the default color, highlight opacity |
 | `[text]` | text box font, size, color and box style |
-| `[keys]`, `[visual-keys]` | key bindings, in vim notation |
+| `[draw]` | pen and marker widths, smoothing (0 to 6 passes), tablet pressure |
+| `[keys]`, `[visual-keys]`, `[draw-keys]` | key bindings, in vim notation |
 
 Colors are `#rrggbb`. A color can also be `accent`, and can take an opacity
 such as `#ffd600 38%`. A binding replaces all default keys of its action.

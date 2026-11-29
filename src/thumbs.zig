@@ -587,7 +587,7 @@ pub const Thumbs = struct {
         const st = self.store orelse return false;
         for (st.items.items) |an| {
             if (an.page != i) continue;
-            const day_mark = an.kind == .highlight and !self.recolor;
+            const day_mark = an.multiplies() and !self.recolor;
             if (layer == .normal or day_mark) return true;
         }
         return false;
