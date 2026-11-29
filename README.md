@@ -152,7 +152,7 @@ appears next to the selection.
 | d, Delete | Delete the selected annotation |
 | u, Ctrl-z | Undo |
 | Ctrl-r, Ctrl-Shift-z | Redo |
-| A | Annotations sidebar (j k move, Enter jumps, e edits, d deletes) |
+| A | Notes tab of the sidebar, which lists the annotations (j k move, Enter jumps, e edits, d deletes) |
 | Ctrl-s | Save the annotations into the PDF |
 
 Click an annotation to select it. In the note editor, Ctrl-Enter saves and Esc cancels.
