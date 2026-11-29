@@ -2718,12 +2718,25 @@ const Reader = struct {
                 common = cm[0..n];
             } else common = fm;
         }
+        // Report in the bar's hint line, which sits right under the input.
         const best = common orelse {
-            self.toast("No installed font starts with \u{201c}{s}\u{201d}", .{arg});
+            var buf: [256]u8 = undefined;
+            c.gtk_label_set_text(self.bar_hint, gtk.printZ(&buf, "No installed font starts with \u{201c}{s}\u{201d}", .{arg}));
             return true;
         };
         if (best.len <= arg.len and count > 1) {
-            self.toast("{d} fonts start with \u{201c}{s}\u{201d}", .{ count, arg });
+            var buf: [512]u8 = undefined;
+            var len = (std.fmt.bufPrint(&buf, "{d} fonts:  ", .{count}) catch @as([]u8, buf[0..0])).len;
+            var shown: usize = 0;
+            for (fams) |fm| {
+                if (fm.len < arg.len or !std.ascii.eqlIgnoreCase(fm[0..arg.len], arg)) continue;
+                const sep = if (shown == 0) "" else "  \u{00b7}  ";
+                const part = std.fmt.bufPrint(buf[len .. buf.len - 1], "{s}{s}", .{ sep, fm }) catch break;
+                len += part.len;
+                shown += 1;
+            }
+            buf[len] = 0;
+            c.gtk_label_set_text(self.bar_hint, buf[0..len :0]);
             return true;
         }
         var buf: [256]u8 = undefined;
