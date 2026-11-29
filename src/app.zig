@@ -173,7 +173,7 @@ fn updateSwatchCss() void {
         w.print("button.swatch-{d} {{ background: #{x:0>6}; }}\n", .{ i, mixed }) catch {};
     }
     const bg = if (uiStyle().dark) config.current.background_dark else config.current.background_light;
-    w.print(".side-content {{ background-color: #{x:0>6}; }}\n", .{bg}) catch {};
+    w.print(".side-content, .empty-page {{ background-color: #{x:0>6}; }}\n", .{bg}) catch {};
     w.writeByte(0) catch return;
     c.gtk_css_provider_load_from_string(provider, @ptrCast(w.buffered().ptr));
 }
@@ -575,6 +575,7 @@ const Pane = struct {
         c.gtk_widget_set_halign(empty_btn, c.GTK_ALIGN_CENTER);
         c.gtk_actionable_set_action_name(@ptrCast(@alignCast(empty_btn)), "win.open");
         c.adw_status_page_set_child(@ptrCast(@alignCast(empty)), empty_btn);
+        gtk.addClass(empty, "empty-page");
         const stack: *c.GtkStack = @ptrCast(c.gtk_stack_new());
         c.gtk_stack_set_transition_type(stack, c.GTK_STACK_TRANSITION_TYPE_CROSSFADE);
         _ = c.gtk_stack_add_named(stack, empty, "empty");

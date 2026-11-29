@@ -157,3 +157,48 @@ tabbar.header-tabs > revealer > box {
   border: none;
   padding: 0;
 }
+
+/* Status pages (new tab, empty sidebar tabs): libadwaita's layout, which
+   some GTK themes leave out. */
+statuspage > scrolledwindow > viewport > box {
+  margin: 36px 12px;
+  border-spacing: 36px;
+}
+
+statuspage > scrolledwindow > viewport > box > clamp > box {
+  border-spacing: 12px;
+}
+
+statuspage image.icon {
+  -gtk-icon-size: 128px;
+  color: alpha(currentColor, 0.5);
+  margin-bottom: 12px;
+}
+
+statuspage .title {
+  font-size: 20pt;
+  font-weight: 800;
+}
+
+statuspage .description {
+  opacity: 0.75;
+}
+
+statuspage.compact > scrolledwindow > viewport > box {
+  margin: 24px 12px;
+  border-spacing: 24px;
+}
+
+statuspage.compact image.icon {
+  -gtk-icon-size: 64px;
+}
+
+statuspage.compact .title {
+  font-size: 15pt;
+}
+
+statuspage button.pill {
+  padding: 10px 32px;
+  border-radius: 999px;
+  font-weight: bold;
+}
