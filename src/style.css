@@ -118,3 +118,8 @@ button.swatch:hover {
 .side-switcher button.toggle > stack > box.wide {
   border-spacing: 6px;
 }
+
+/* A soft shadow from the sidebar onto the pages, which share its color. */
+.side-pane {
+  box-shadow: 1px 0 3px alpha(black, 0.35), 4px 0 14px alpha(black, 0.45);
+}

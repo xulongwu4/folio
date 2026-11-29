@@ -1724,6 +1724,7 @@ const Reader = struct {
         c.adw_view_switcher_set_policy(@ptrCast(@alignCast(switcher)), c.ADW_VIEW_SWITCHER_POLICY_WIDE);
         gtk.addClass(switcher, "side-switcher");
         const side_view = c.adw_toolbar_view_new();
+        gtk.addClass(side_view, "side-pane");
         const side_header = c.adw_header_bar_new();
         c.adw_header_bar_set_title_widget(@ptrCast(@alignCast(side_header)), switcher);
         c.adw_toolbar_view_add_top_bar(@ptrCast(@alignCast(side_view)), side_header);
