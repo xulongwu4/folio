@@ -7,6 +7,8 @@ const document = @import("document.zig");
 const annotations = @import("annotations.zig");
 const config = @import("config.zig");
 const viewer = @import("viewer.zig");
+const canvas = @import("canvas.zig");
+const render = @import("render.zig");
 
 const Document = document.Document;
 
@@ -25,11 +27,23 @@ pub const Listener = struct {
     activate: ?*const fn (?*anyopaque, usize) void = null,
 };
 
-const Cached = struct { surface: *c.cairo_surface_t, px: f64, recolor: bool };
+const Cached = struct {
+    texture: ?*c.GdkTexture = null,
+    px: f64 = 0,
+    recolor: bool = false,
+    /// Rendered with old night colors; still drawn until replaced.
+    stale: bool = false,
+    /// Render in flight, and what was last asked for.
+    job: ?*render.Job = null,
+    job_px: f64 = 0,
+    job_recolor: bool = false,
+    failed: bool = false,
+};
 
 pub const Thumbs = struct {
     gpa: std.mem.Allocator,
     area: *c.GtkWidget,
+    delegate: canvas.Delegate = .{},
     controllers: [4]*c.GtkEventController = undefined,
     listener: Listener = .{},
     doc: ?*const Document = null,
@@ -66,15 +80,15 @@ pub const Thumbs = struct {
 
     pub fn create(gpa: std.mem.Allocator, size: f64) !*Thumbs {
         const self = try gpa.create(Thumbs);
-        const area = c.gtk_drawing_area_new();
+        self.* = .{ .gpa = gpa, .area = undefined, .size = size };
+        self.delegate = .{ .ctx = self, .snapshot = &onSnapshot, .resize = &onResize };
+        const area = canvas.new(&self.delegate);
         _ = c.g_object_ref_sink(area);
-        self.* = .{ .gpa = gpa, .area = area, .size = size };
+        self.area = area;
         c.gtk_widget_set_focusable(area, 1);
         c.gtk_widget_set_hexpand(area, 1);
         c.gtk_widget_set_vexpand(area, 1);
         gtk.addClass(area, "thumbs");
-        c.gtk_drawing_area_set_draw_func(@ptrCast(@alignCast(area)), &onDraw, self, null);
-        gtk.connect(area, "resize", &onResize, self);
 
         const scroll = c.gtk_event_controller_scroll_new(c.GTK_EVENT_CONTROLLER_SCROLL_VERTICAL | c.GTK_EVENT_CONTROLLER_SCROLL_KINETIC);
         gtk.connect(scroll, "scroll", &onScroll, self);
@@ -96,7 +110,7 @@ pub const Thumbs = struct {
     pub fn destroy(self: *Thumbs) void {
         if (self.tick_id != 0) c.gtk_widget_remove_tick_callback(self.area, self.tick_id);
         if (self.render_id != 0) _ = c.g_source_remove(self.render_id);
-        c.gtk_drawing_area_set_draw_func(@ptrCast(@alignCast(self.area)), null, null, null);
+        canvas.setDelegate(self.area, null);
         _ = c.g_signal_handlers_disconnect_matched(self.area, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
         for (self.controllers) |ctl| _ = c.g_signal_handlers_disconnect_matched(ctl, c.G_SIGNAL_MATCH_DATA, 0, 0, null, null, self);
         self.clearCache();
@@ -146,7 +160,8 @@ pub const Thumbs = struct {
     pub fn setRecolor(self: *Thumbs, on: bool) void {
         if (self.recolor == on) return;
         self.recolor = on;
-        self.redraw();
+        self.scheduleRender();
+        c.gtk_widget_queue_draw(self.area);
     }
 
     pub fn setStyle(self: *Thumbs, dark: bool, accent: [3]f64) void {
@@ -157,7 +172,16 @@ pub const Thumbs = struct {
 
     /// Render again, after the night colors changed.
     pub fn refresh(self: *Thumbs) void {
-        self.redraw();
+        var it = self.cache.valueIterator();
+        while (it.next()) |e| {
+            if (e.recolor) e.stale = true;
+            if (e.job != null and e.job_recolor) {
+                render.cancel(e.job.?);
+                e.job = null;
+            }
+        }
+        self.scheduleRender();
+        c.gtk_widget_queue_draw(self.area);
     }
 
     /// Annotations are drawn over the cached pages, so a redraw shows edits.
@@ -173,7 +197,7 @@ pub const Thumbs = struct {
 
     fn clearCache(self: *Thumbs) void {
         var it = self.cache.valueIterator();
-        while (it.next()) |e| c.cairo_surface_destroy(e.surface);
+        while (it.next()) |e| release(e);
         self.cache.clearRetainingCapacity();
     }
 
@@ -442,12 +466,15 @@ pub const Thumbs = struct {
         c.gtk_widget_queue_draw(self.area);
     }
 
-    fn onResize(_: ?*anyopaque, w: c_int, h: c_int, data: ?*anyopaque) callconv(.c) void {
-        const self: *Thumbs = @ptrCast(@alignCast(data));
+    fn onResize(ctx: ?*anyopaque, w: c_int, h: c_int) void {
+        const self: *Thumbs = @ptrCast(@alignCast(ctx));
+        const fw: f64 = @floatFromInt(w);
+        const fh: f64 = @floatFromInt(h);
+        if (fw == self.view_w and fh == self.view_h) return;
         // Keep the top row in place across a change of columns.
         const top = if (self.view_w > 0) self.indexAt(pad + 1, pad + 1) else null;
-        self.view_w = @floatFromInt(w);
-        self.view_h = @floatFromInt(h);
+        self.view_w = fw;
+        self.view_h = fh;
         if (top) |t| {
             const y = self.cellAt(t)[1] - pad;
             self.y = y;
@@ -470,7 +497,10 @@ pub const Thumbs = struct {
     fn needsRender(self: *const Thumbs, i: usize) bool {
         const e = self.cache.get(i) orelse return true;
         const want = self.wantPx(i);
-        return e.recolor != self.recolor or @abs(e.px - want) > want * 0.12;
+        const asked = @abs(e.job_px - want) <= want * 0.12 and e.job_recolor == self.recolor;
+        if (e.job != null) return !asked;
+        if (e.failed and asked) return false;
+        return e.texture == null or e.stale or e.recolor != self.recolor or @abs(e.px - want) > want * 0.12;
     }
 
     fn scheduleRender(self: *Thumbs) void {
@@ -478,73 +508,124 @@ pub const Thumbs = struct {
         self.render_id = c.g_idle_add_full(c.G_PRIORITY_DEFAULT_IDLE + 10, @ptrCast(&onRenderIdle), self, null);
     }
 
-    fn render(self: *Thumbs, i: usize) void {
+    /// Ask the render thread for page i. Thumbnails come after the pages
+    /// of the viewer.
+    fn request(self: *Thumbs, i: usize, priority: i32) void {
+        const gop = self.cache.getOrPut(self.gpa, i) catch return;
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        const e = gop.value_ptr;
+        if (e.job) |j| render.cancel(j);
+        e.job = null;
         const px = self.wantPx(i);
-        const surf = self.doc.?.render(i, px, self.recolor) orelse return;
-        const gop = self.cache.getOrPut(self.gpa, i) catch {
-            c.cairo_surface_destroy(surf);
+        e.job_px = px;
+        e.job_recolor = self.recolor;
+        e.failed = false;
+        const d = self.doc.?;
+        if (d.renderer) |r| {
+            e.job = r.request(i, px, self.recolor, priority, self, &onRendered);
+            if (e.job != null) return;
+        }
+        const night: ?document.Night = if (self.recolor) .{ .paper = document.night_paper, .ink = document.night_ink } else null;
+        const surf = document.renderPage(d.pages[i], d.sizes[i], px, night);
+        const tex = if (surf) |sf| render.textureOf(sf) else null;
+        defer if (tex) |t| c.g_object_unref(t);
+        self.setPage(i, tex, px, self.recolor);
+    }
+
+    fn setPage(self: *Thumbs, i: usize, tex: ?*c.GdkTexture, px: f64, recolor: bool) void {
+        const e = self.cache.getPtr(i) orelse return;
+        const t = tex orelse {
+            e.failed = true;
             return;
         };
-        if (gop.found_existing) c.cairo_surface_destroy(gop.value_ptr.surface);
-        gop.value_ptr.* = .{ .surface = surf, .px = px, .recolor = self.recolor };
+        if (e.texture) |old| c.g_object_unref(old);
+        e.texture = @ptrCast(@alignCast(c.g_object_ref(t)));
+        e.px = px;
+        e.recolor = recolor;
+        e.stale = false;
         c.gtk_widget_queue_draw(self.area);
     }
 
-    /// Render one page per call: visible ones first, then a row before and
-    /// after, then drop pages far from the screen.
+    fn onRendered(ctx: ?*anyopaque, job: *render.Job, tex: ?*c.GdkTexture) void {
+        const self: *Thumbs = @ptrCast(@alignCast(ctx));
+        const e = self.cache.getPtr(job.page) orelse return;
+        if (e.job != job) return;
+        e.job = null;
+        self.setPage(job.page, tex, job.px, job.recolor);
+    }
+
+    fn release(e: *Cached) void {
+        if (e.job) |j| render.cancel(j);
+        if (e.texture) |t| c.g_object_unref(t);
+        e.* = .{};
+    }
+
+    /// Queue the visible pages, then a row before and after, and drop
+    /// pages far from the screen.
     fn onRenderIdle(data: ?*anyopaque) callconv(.c) c.gboolean {
         const self: *Thumbs = @ptrCast(@alignCast(data));
-        const r = self.visibleRange() orelse {
-            self.render_id = 0;
-            return 0;
-        };
+        self.render_id = 0;
+        if (self.doc == null) return 0;
+        const r = self.visibleRange() orelse return 0;
         var i = r[0];
-        while (i <= r[1]) : (i += 1) if (self.needsRender(i)) {
-            self.render(i);
-            return 1;
-        };
+        while (i <= r[1]) : (i += 1) if (self.needsRender(i)) self.request(i, 2);
         const cols = self.columns();
         const n = self.count();
         const lo = r[0] -| cols;
         const hi = @min(n - 1, r[1] + cols);
         i = lo;
-        while (i <= hi) : (i += 1) if (self.needsRender(i)) {
-            self.render(i);
-            return 1;
-        };
+        while (i <= hi) : (i += 1) if (self.needsRender(i)) self.request(i, 3);
         const keep_lo = r[0] -| 3 * cols;
         const keep_hi = r[1] + 3 * cols;
         var stale: std.ArrayList(usize) = .empty;
         defer stale.deinit(self.gpa);
         var it = self.cache.iterator();
         while (it.next()) |e| if (e.key_ptr.* < keep_lo or e.key_ptr.* > keep_hi) stale.append(self.gpa, e.key_ptr.*) catch break;
-        for (stale.items) |k| if (self.cache.fetchRemove(k)) |kv| c.cairo_surface_destroy(kv.value.surface);
-        self.render_id = 0;
+        for (stale.items) |k| if (self.cache.fetchRemove(k)) |kv| {
+            var e = kv.value;
+            release(&e);
+        };
         return 0;
     }
 
     // ----- drawing -----
 
-    fn onDraw(_: ?*c.GtkDrawingArea, cr: ?*c.cairo_t, _: c_int, _: c_int, data: ?*anyopaque) callconv(.c) void {
-        const self: *Thumbs = @ptrCast(@alignCast(data));
-        if (c.gtk_widget_get_native(self.area)) |native| {
-            if (c.gtk_native_get_surface(native)) |surface| {
-                const dev = c.gdk_surface_get_scale(surface);
-                if (dev > 0 and dev != self.dev) {
-                    self.dev = dev;
-                    self.scheduleRender();
-                }
-            }
+    fn onSnapshot(ctx: ?*anyopaque, sn: *c.GtkSnapshot) void {
+        const self: *Thumbs = @ptrCast(@alignCast(ctx));
+        const dev = canvas.deviceScale(self.area);
+        if (dev != self.dev) {
+            self.dev = dev;
+            self.scheduleRender();
         }
-        self.draw(cr.?);
+        self.snapshot(sn);
     }
 
-    fn draw(self: *Thumbs, cr: *c.cairo_t) void {
-        viewer.setRgb(cr, if (self.dark) config.current.background_dark else config.current.background_light, 1);
-        c.cairo_paint(cr);
-        const doc = self.doc orelse return;
+    /// Whether page i has annotations drawn in layer.
+    fn hasAnnots(self: *const Thumbs, i: usize, layer: viewer.Layer) bool {
+        const st = self.store orelse return false;
+        for (st.items.items) |an| {
+            if (an.page != i) continue;
+            const day_mark = an.kind == .highlight and !self.recolor;
+            if (layer == .normal or day_mark) return true;
+        }
+        return false;
+    }
+
+    fn drawAnnots(self: *const Thumbs, sn: *c.GtkSnapshot, i: usize, box: [4]f64, s: f64, layer: viewer.Layer) void {
+        const cr = canvas.cairo(sn, box[0], box[1], box[2], box[3]) orelse return;
+        defer c.cairo_destroy(cr);
+        for (self.store.?.items.items) |an| {
+            if (an.page == i) viewer.drawAnnot(cr, an, box[0], box[1], s, self.recolor, layer);
+        }
+    }
+
+    fn snapshot(self: *Thumbs, sn: *c.GtkSnapshot) void {
+        const bg = if (self.dark) config.current.background_dark else config.current.background_light;
+        canvas.fill(sn, canvas.rgba(bg, 1), 0, 0, self.view_w, self.view_h);
+        if (self.doc == null) return;
         const r = self.visibleRange() orelse return;
         const a = self.accent;
+        const accent = canvas.rgbaF(a[0], a[1], a[2], 1);
         const fg: f64 = if (self.dark) 1 else 0;
         const has_focus = self.focused() or self.show_cursor;
         const cw = self.cellW();
@@ -554,13 +635,9 @@ pub const Thumbs = struct {
             const o = self.cellAt(i);
             const cy = o[1] - self.y;
             if (i == self.cursor and has_focus) {
-                viewer.roundedRect(cr, o[0] - 7, cy - 7, cw + 14, ch + label_h + 7, 10);
-                c.cairo_set_source_rgba(cr, a[0], a[1], a[2], 0.2);
-                c.cairo_fill(cr);
+                canvas.fillRounded(sn, canvas.rgbaF(a[0], a[1], a[2], 0.2), o[0] - 7, cy - 7, cw + 14, ch + label_h + 7, 10);
             } else if (self.hover == i) {
-                viewer.roundedRect(cr, o[0] - 7, cy - 7, cw + 14, ch + label_h + 7, 10);
-                c.cairo_set_source_rgba(cr, fg, fg, fg, 0.06);
-                c.cairo_fill(cr);
+                canvas.fillRounded(sn, canvas.rgbaF(fg, fg, fg, 0.06), o[0] - 7, cy - 7, cw + 14, ch + label_h + 7, 10);
             }
             const pr = self.pageRect(i);
             const d = self.dev;
@@ -568,34 +645,28 @@ pub const Thumbs = struct {
             const y = viewer.snap(pr[1] - self.y, d);
             const w = viewer.snap(pr[0] + pr[2], d) - x;
             const h = viewer.snap(pr[1] - self.y + pr[3], d) - y;
-            viewer.drawShadow(cr, x, y, w, h, self.dark);
-            c.cairo_save(cr);
-            c.cairo_rectangle(cr, x, y, w, h);
-            c.cairo_clip(cr);
-            if (self.cache.get(i)) |e| {
-                c.cairo_save(cr);
-                c.cairo_translate(cr, x, y);
-                const k = pr[4] / e.px;
-                c.cairo_scale(cr, k, k);
-                c.cairo_set_source_surface(cr, e.surface, 0, 0);
-                c.cairo_pattern_set_filter(c.cairo_get_source(cr), c.CAIRO_FILTER_GOOD);
-                c.cairo_paint(cr);
-                c.cairo_restore(cr);
+            const box = [4]f64{ x, y, w, h };
+            canvas.shadow(sn, x, y, w, h, self.dark);
+            canvas.pushClip(sn, x, y, w, h);
+            const marks = !self.recolor and self.hasAnnots(i, .multiply);
+            if (marks) c.gtk_snapshot_push_blend(sn, c.GSK_BLEND_MODE_MULTIPLY);
+            const e = self.cache.get(i) orelse Cached{};
+            if (e.texture) |tex| {
+                canvas.texture(sn, tex, x, y, pr[4] / e.px, d);
             } else {
-                const paper = if (self.recolor) document.night_paper else [3]u8{ 255, 255, 255 };
-                c.cairo_set_source_rgb(cr, rgb(paper[0]), rgb(paper[1]), rgb(paper[2]));
-                c.cairo_paint(cr);
+                const np = document.night_paper;
+                const paper: u32 = if (self.recolor) @as(u32, np[0]) << 16 | @as(u32, np[1]) << 8 | np[2] else 0xffffff;
+                canvas.fill(sn, canvas.rgba(paper, 1), x, y, w, h);
             }
-            if (self.store) |st| for (st.items.items) |an| {
-                if (an.page == i) viewer.drawAnnot(cr, an, x, y, pr[4], self.recolor);
-            };
-            c.cairo_restore(cr);
-            if (i == self.current) {
-                viewer.roundedRect(cr, x - 3.5, y - 3.5, w + 7, h + 7, 4);
-                c.cairo_set_source_rgba(cr, a[0], a[1], a[2], 1);
-                c.cairo_set_line_width(cr, 2.5);
-                c.cairo_stroke(cr);
+            if (marks) {
+                c.gtk_snapshot_pop(sn);
+                self.drawAnnots(sn, i, box, pr[4], .multiply);
+                c.gtk_snapshot_pop(sn);
             }
+            if (self.hasAnnots(i, .normal)) self.drawAnnots(sn, i, box, pr[4], .normal);
+            c.gtk_snapshot_pop(sn);
+            if (i == self.current) canvas.border(sn, accent, x - 4.75, y - 4.75, w + 9.5, h + 9.5, 5.25, 2.5);
+
             var buf: [24]u8 = undefined;
             const label = c.gtk_widget_create_pango_layout(self.area, gtk.printZ(&buf, "{d}", .{i + 1}));
             defer c.g_object_unref(label);
@@ -604,37 +675,32 @@ pub const Thumbs = struct {
             c.pango_layout_get_pixel_size(label, &lw, &lh);
             const lx = o[0] + (cw - @as(f64, @floatFromInt(lw))) / 2;
             const ly = cy + ch + (label_h - @as(f64, @floatFromInt(lh))) / 2 + 2;
+            var color = canvas.rgbaF(fg, fg, fg, 0.65);
             if (i == self.current) {
                 const pw = @as(f64, @floatFromInt(lw)) + 14;
                 const ph = @as(f64, @floatFromInt(lh)) + 2;
-                viewer.roundedRect(cr, o[0] + (cw - pw) / 2, ly - 1, pw, ph, ph / 2);
-                c.cairo_set_source_rgba(cr, a[0], a[1], a[2], 1);
-                c.cairo_fill(cr);
-                c.cairo_set_source_rgba(cr, 1, 1, 1, 1);
-            } else c.cairo_set_source_rgba(cr, fg, fg, fg, 0.65);
-            c.cairo_move_to(cr, lx, ly);
-            c.pango_cairo_show_layout(cr, label);
+                canvas.fillRounded(sn, accent, o[0] + (cw - pw) / 2, ly - 1, pw, ph, ph / 2);
+                color = canvas.rgbaF(1, 1, 1, 1);
+            }
+            c.gtk_snapshot_save(sn);
+            const pt = c.graphene_point_t{ .x = @floatCast(lx), .y = @floatCast(ly) };
+            c.gtk_snapshot_translate(sn, &pt);
+            c.gtk_snapshot_append_layout(sn, label, &color);
+            c.gtk_snapshot_restore(sn);
         }
-        _ = doc;
-        self.drawScrollbar(cr);
+        self.drawScrollbar(sn);
     }
 
-    fn drawScrollbar(self: *Thumbs, cr: *c.cairo_t) void {
+    fn drawScrollbar(self: *Thumbs, sn: *c.GtkSnapshot) void {
         const ch = self.contentH();
         if (self.bar_alpha <= 0 or ch <= self.view_h) return;
         const thumb = @max(36, self.view_h * self.view_h / ch);
         const avail = self.view_h - thumb - 8;
         const y = 4 + avail * std.math.clamp(self.y / (ch - self.view_h), 0, 1);
-        viewer.roundedRect(cr, self.view_w - 9, y, 5, thumb, 2.5);
         const g: f64 = if (self.dark) 1 else 0;
-        c.cairo_set_source_rgba(cr, g, g, g, 0.4 * self.bar_alpha);
-        c.cairo_fill(cr);
+        canvas.fillRounded(sn, canvas.rgbaF(g, g, g, 0.4 * self.bar_alpha), self.view_w - 9, y, 5, thumb, 2.5);
     }
 };
-
-fn rgb(v: u8) f64 {
-    return @as(f64, @floatFromInt(v)) / 255;
-}
 
 test "thumbs api compiles" {
     std.testing.refAllDecls(Thumbs);

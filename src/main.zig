@@ -24,4 +24,6 @@ test {
     _ = @import("book.zig");
     _ = @import("thumbs.zig");
     _ = @import("thumbnailer.zig");
+    _ = @import("canvas.zig");
+    _ = @import("render.zig");
 }

@@ -6,6 +6,7 @@ const text = @import("text.zig");
 const annotations = @import("annotations.zig");
 const freetext = @import("freetext.zig");
 const pdfap = @import("pdfap.zig");
+const render = @import("render.zig");
 const Annot = annotations.Annot;
 
 pub const OutlineItem = struct {
@@ -28,6 +29,9 @@ pub const Match = struct {
 /// Night mode maps white paper to this color and black ink to night_ink.
 pub var night_paper = [3]u8{ 0x24, 0x24, 0x29 };
 pub var night_ink = [3]u8{ 0xdc, 0xdc, 0xe2 };
+
+/// Night colors that a page is rendered with.
+pub const Night = struct { paper: [3]u8, ink: [3]u8 };
 
 /// Native annotation types that Folio draws and edits itself.
 const own_annots: c.PopplerRenderAnnotsFlags = c.POPPLER_RENDER_ANNOTS_TEXT | c.POPPLER_RENDER_ANNOTS_HIGHLIGHT |
@@ -55,6 +59,8 @@ pub const Document = struct {
     /// Size of the file when it was opened. poppler saves by appending
     /// an update to these bytes.
     base_size: u64 = 0,
+    /// Renders pages on a worker thread.
+    renderer: ?*render.Renderer = null,
 
     pub fn open(gpa: std.mem.Allocator, file: *c.GFile, err: *?*c.GError) !Document {
         const doc = c.poppler_document_new_from_gfile(file, null, null, @ptrCast(err)) orelse return error.OpenFailed;
@@ -77,10 +83,11 @@ pub const Document = struct {
             base_size = @intCast(@max(0, c.g_file_info_get_size(info)));
             c.g_object_unref(info);
         }
-        return .{ .doc = doc, .file = file, .pages = pages, .sizes = sizes, .base_size = base_size };
+        return .{ .doc = doc, .file = file, .pages = pages, .sizes = sizes, .base_size = base_size, .renderer = render.Renderer.create(file, sizes) catch null };
     }
 
     pub fn deinit(self: *Document, gpa: std.mem.Allocator) void {
+        if (self.renderer) |r| r.destroy();
         for (self.pages) |p| c.g_object_unref(p);
         gpa.free(self.pages);
         gpa.free(self.sizes);
@@ -188,28 +195,6 @@ pub const Document = struct {
                 .y2 = h - @min(r.y1, r.y2),
             });
         }
-    }
-
-    /// Render page i at px_scale device pixels per point.
-    pub fn render(self: Document, i: usize, px_scale: f64, recolor: bool) ?*c.cairo_surface_t {
-        const s = self.sizes[i];
-        const w: c_int = @intFromFloat(@max(1, @ceil(s.w * px_scale)));
-        const h: c_int = @intFromFloat(@max(1, @ceil(s.h * px_scale)));
-        const surf = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, w, h) orelse return null;
-        if (c.cairo_surface_status(surf) != c.CAIRO_STATUS_SUCCESS) {
-            c.cairo_surface_destroy(surf);
-            return null;
-        }
-        const cr = c.cairo_create(surf);
-        c.cairo_set_source_rgb(cr, 1, 1, 1);
-        c.cairo_paint(cr);
-        c.cairo_scale(cr, px_scale, px_scale);
-        c.poppler_page_render_full(self.pages[i], cr, 0, render_flags);
-        c.cairo_destroy(cr);
-        c.cairo_surface_flush(surf);
-        if (recolor) recolorSurface(surf);
-        c.cairo_surface_mark_dirty(surf);
-        return surf;
     }
 
     /// The text layer of page i.
@@ -486,20 +471,47 @@ fn fromPoppler(col: c.PopplerColor) u32 {
     return (@as(u32, col.red >> 8) << 16) | (@as(u32, col.green >> 8) << 8) | (col.blue >> 8);
 }
 
+/// Render a page at px_scale device pixels per point, on white paper or
+/// recolored for night mode. Safe on any thread for a page that no
+/// other thread uses.
+pub fn renderPage(page: *c.PopplerPage, size: layout.Size, px_scale: f64, night: ?Night) ?*c.cairo_surface_t {
+    const w: c_int = @intFromFloat(@max(1, @ceil(size.w * px_scale)));
+    const h: c_int = @intFromFloat(@max(1, @ceil(size.h * px_scale)));
+    const surf = c.cairo_image_surface_create(c.CAIRO_FORMAT_ARGB32, w, h) orelse return null;
+    if (c.cairo_surface_status(surf) != c.CAIRO_STATUS_SUCCESS) {
+        c.cairo_surface_destroy(surf);
+        return null;
+    }
+    const cr = c.cairo_create(surf);
+    c.cairo_set_source_rgb(cr, 1, 1, 1);
+    c.cairo_paint(cr);
+    c.cairo_scale(cr, px_scale, px_scale);
+    c.poppler_page_render_full(page, cr, 0, render_flags);
+    c.cairo_destroy(cr);
+    c.cairo_surface_flush(surf);
+    if (night) |n| recolorSurface(surf, n);
+    c.cairo_surface_mark_dirty(surf);
+    return surf;
+}
+
 /// Night mode: map luminance from white..black to night_paper..night_ink,
 /// keeping some of the hue of colored content.
-fn recolorSurface(surf: *c.cairo_surface_t) void {
+fn recolorSurface(surf: *c.cairo_surface_t, night: Night) void {
     const data = c.cairo_image_surface_get_data(surf) orelse return;
     const w: usize = @intCast(c.cairo_image_surface_get_width(surf));
     const h: usize = @intCast(c.cairo_image_surface_get_height(surf));
     const stride: usize = @intCast(c.cairo_image_surface_get_stride(surf));
     for (0..h) |y| {
         const row: [*]u32 = @ptrCast(@alignCast(data + y * stride));
-        for (0..w) |x| row[x] = recolorPixel(row[x]);
+        for (0..w) |x| row[x] = recolorWith(row[x], night.paper, night.ink);
     }
 }
 
 pub fn recolorPixel(px: u32) u32 {
+    return recolorWith(px, night_paper, night_ink);
+}
+
+pub fn recolorWith(px: u32, to_paper: [3]u8, to_ink: [3]u8) u32 {
     const r: i32 = @intCast((px >> 16) & 0xff);
     const g: i32 = @intCast((px >> 8) & 0xff);
     const b: i32 = @intCast(px & 0xff);
@@ -510,8 +522,8 @@ pub fn recolorPixel(px: u32) u32 {
     var out: u32 = 0xff000000;
     inline for (0..3) |k| {
         const v = std.math.clamp(ch[k], 0, 255);
-        const paper: i32 = night_paper[k];
-        const ink: i32 = night_ink[k];
+        const paper: i32 = to_paper[k];
+        const ink: i32 = to_ink[k];
         // v = 255 (was black) -> ink, v = 0 (was white) -> paper.
         const m: u32 = @intCast(paper + @divTrunc((ink - paper) * v, 255));
         out |= m << @intCast(16 - 8 * k);

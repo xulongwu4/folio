@@ -5,7 +5,11 @@ A keyboard-driven PDF reader written in Zig, on GTK4, libadwaita and Poppler.
 ## Features
 
 - Continuous scrolling with smooth animation, drop shadows and HiDPI rendering.
-- Background rendering with prefetching and a bounded page cache.
+- Pages render on a worker thread, with prefetching and a bounded page
+  cache, so scrolling and zooming never wait for Poppler.
+- Rendered pages are GPU textures: GTK composites pages, shadows and
+  highlights on the GPU (Vulkan or OpenGL), and only the annotation
+  overlay is drawn with cairo.
 - Vim-style keys, count prefixes ("12G", "5j") and a ":" command bar with completion.
 - Incremental search with smart case. Matches are highlighted and you move between them with n and N.
 - Outline (table of contents) sidebar that you can use from the keyboard.
@@ -257,6 +261,8 @@ Type ":" and then a command. Unique prefixes work, and Tab completes.
     src/book.zig       an open document shared by panes: outline, annotations,
                        sidecar file, export
     src/viewer.zig     page canvas: scrolling, zoom, render cache, search
+    src/canvas.zig     GtkWidget subclass that draws with GtkSnapshot render nodes
+    src/render.zig     worker thread that renders pages into GPU textures
     src/thumbs.zig     thumbnail grid for the sidebar and the overview
     src/thumbnailer.zig  "folio --thumbnail" for file managers
     src/document.zig   Poppler wrapper: pages, outline, search, rendering, recolor,

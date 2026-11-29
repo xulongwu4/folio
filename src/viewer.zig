@@ -1,6 +1,6 @@
-//! The document canvas: a GtkDrawingArea with its own smooth scrolling,
-//! zooming, background page rendering, search highlighting, text
-//! selection and annotations.
+//! The document canvas: a widget with its own smooth scrolling, zooming,
+//! page rendering on a worker thread, search highlighting, text selection
+//! and annotations. Pages are drawn as GPU textures.
 const std = @import("std");
 const c = @import("c");
 const gtk = @import("gtk.zig");
@@ -10,6 +10,8 @@ const text = @import("text.zig");
 const annotations = @import("annotations.zig");
 const freetext = @import("freetext.zig");
 const config = @import("config.zig");
+const canvas = @import("canvas.zig");
+const render = @import("render.zig");
 
 const Document = document.Document;
 const Match = document.Match;
@@ -34,12 +36,22 @@ fn zoomStep() f64 {
 const unit_scale: f64 = 96.0 / 72.0;
 
 const Cached = struct {
-    surface: ?*c.cairo_surface_t = null,
+    texture: ?*c.GdkTexture = null,
     px: f64 = 0,
     recolor: bool = false,
     /// Rendered with old night colors; still drawn until replaced.
     stale: bool = false,
+    /// Render in flight, and what was last asked for.
+    job: ?*render.Job = null,
+    job_px: f64 = 0,
+    job_recolor: bool = false,
+    /// The last render failed; not retried with the same parameters.
+    failed: bool = false,
 };
+
+/// What drawAnnot draws: day-mode highlight fills, which are multiplied
+/// with the page, or everything else.
+pub const Layer = enum { multiply, normal };
 
 pub const Mode = enum { normal, hint, visual, draw };
 pub const HintPurpose = enum { visual, note, freetext };
@@ -81,6 +93,7 @@ pub const Listener = struct {
 pub const Viewer = struct {
     gpa: std.mem.Allocator,
     area: *c.GtkWidget,
+    delegate: canvas.Delegate = .{},
     listener: Listener = .{},
 
     doc: ?*const Document = null,
@@ -165,14 +178,14 @@ pub const Viewer = struct {
     /// The viewer frees itself when its drawing area is finalized.
     pub fn create(gpa: std.mem.Allocator) !*Viewer {
         const self = try gpa.create(Viewer);
-        const area: *c.GtkWidget = c.gtk_drawing_area_new();
-        self.* = .{ .gpa = gpa, .area = area };
+        self.* = .{ .gpa = gpa, .area = undefined };
+        self.delegate = .{ .ctx = self, .snapshot = &onSnapshot, .resize = &onResize };
+        const area = canvas.new(&self.delegate);
+        self.area = area;
         c.gtk_widget_set_hexpand(area, 1);
         c.gtk_widget_set_vexpand(area, 1);
         c.gtk_widget_set_focusable(area, 1);
         c.gtk_widget_set_overflow(area, c.GTK_OVERFLOW_HIDDEN);
-        c.gtk_drawing_area_set_draw_func(@ptrCast(@alignCast(area)), @ptrCast(&onDraw), self, null);
-        gtk.connect(area, "resize", &onResize, self);
         c.g_object_weak_ref(@ptrCast(@alignCast(area)), @ptrCast(&onFinalized), self);
 
         const scroll = c.gtk_event_controller_scroll_new(c.GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES | c.GTK_EVENT_CONTROLLER_SCROLL_KINETIC);
@@ -220,7 +233,7 @@ pub const Viewer = struct {
             _ = c.g_source_remove(self.render_id);
             self.render_id = 0;
         }
-        for (self.cache) |e| if (e.surface) |s| c.cairo_surface_destroy(s);
+        for (0..self.cache.len) |k| self.dropPage(k);
         self.gpa.free(self.cache);
         self.cache = &.{};
         if (self.lay) |*l| l.deinit(self.gpa);
@@ -468,9 +481,14 @@ pub const Viewer = struct {
     /// Apply a new config: redraw, re-render night pages and, when the
     /// page spacing changed, lay the pages out again.
     pub fn refresh(self: *Viewer, relayout: bool) void {
-        for (self.cache) |*e| if (e.recolor) {
-            e.stale = true;
-        };
+        for (self.cache) |*e| {
+            if (e.recolor) e.stale = true;
+            // A night page in flight has the old colors.
+            if (e.job != null and e.job_recolor) {
+                render.cancel(e.job.?);
+                e.job = null;
+            }
+        }
         if (relayout and self.lay != null and self.view_w > 0) self.applyState(self.state());
         c.gtk_widget_queue_draw(self.area);
         self.scheduleRender();
@@ -823,7 +841,7 @@ pub const Viewer = struct {
         self.notifyAnnots();
     }
 
-    fn drawAnnots(self: *Viewer, cr: *c.cairo_t, page: usize, left: f64, top: f64) void {
+    fn drawAnnots(self: *Viewer, cr: *c.cairo_t, page: usize, left: f64, top: f64, layer: Layer) void {
         const store = self.store orelse return;
         const s = self.scale;
         for (store.items.items) |item| {
@@ -838,8 +856,8 @@ pub const Viewer = struct {
             c.cairo_save(cr);
             defer c.cairo_restore(cr);
             if (dragged and self.drag_mode == .move) c.cairo_translate(cr, self.drag_dx * s, self.drag_dy * s);
-            drawAnnot(cr, a, left, top, s, self.recolor);
-            if (self.selected != a.id) continue;
+            drawAnnot(cr, a, left, top, s, self.recolor, layer);
+            if (self.selected != a.id or layer != .normal) continue;
             c.cairo_save(cr);
             switch (a.kind) {
                 // Outline each line of text markup so the box does not cross
@@ -938,7 +956,11 @@ pub const Viewer = struct {
 
     fn needsRender(self: *const Viewer, i: usize) bool {
         const e = self.cache[i];
-        return e.surface == null or e.stale or @abs(e.px - self.wantPx(i)) > 1e-6 or e.recolor != self.recolor;
+        const px = self.wantPx(i);
+        const asked = @abs(e.job_px - px) < 1e-6 and e.job_recolor == self.recolor;
+        if (e.job != null) return !asked;
+        if (e.failed and asked) return false;
+        return e.texture == null or e.stale or @abs(e.px - px) > 1e-6 or e.recolor != self.recolor;
     }
 
     fn scheduleRender(self: *Viewer) void {
@@ -946,61 +968,92 @@ pub const Viewer = struct {
             self.render_id = c.g_idle_add_full(c.G_PRIORITY_DEFAULT_IDLE, @ptrCast(&onRenderIdle), self, null);
     }
 
-    fn renderPage(self: *Viewer, i: usize) void {
+    /// Ask the document's render thread for page i; lower priority runs first.
+    fn requestPage(self: *Viewer, i: usize, priority: i32) void {
+        const e = &self.cache[i];
+        if (e.job) |j| render.cancel(j);
+        e.job = null;
         const px = self.wantPx(i);
-        const surf = self.doc.?.render(i, px, self.recolor);
-        if (self.cache[i].surface) |old| c.cairo_surface_destroy(old);
-        self.cache[i] = .{ .surface = surf, .px = px, .recolor = self.recolor };
+        e.job_px = px;
+        e.job_recolor = self.recolor;
+        e.failed = false;
+        const d = self.doc.?;
+        if (d.renderer) |r| {
+            e.job = r.request(i, px, self.recolor, priority, self, &onRendered);
+            if (e.job != null) return;
+        }
+        // No render thread: render here.
+        const night: ?document.Night = if (self.recolor) .{ .paper = document.night_paper, .ink = document.night_ink } else null;
+        const surf = document.renderPage(d.pages[i], d.sizes[i], px, night);
+        const tex = if (surf) |sf| render.textureOf(sf) else null;
+        defer if (tex) |t| c.g_object_unref(t);
+        self.setPage(i, tex, px, self.recolor);
+    }
+
+    fn setPage(self: *Viewer, i: usize, tex: ?*c.GdkTexture, px: f64, recolor: bool) void {
+        const e = &self.cache[i];
+        const t = tex orelse {
+            e.failed = true;
+            return;
+        };
+        if (e.texture) |old| c.g_object_unref(old);
+        e.texture = @ptrCast(@alignCast(c.g_object_ref(t)));
+        e.px = px;
+        e.recolor = recolor;
+        e.stale = false;
         c.gtk_widget_queue_draw(self.area);
     }
 
-    /// Render one page per idle call: visible pages, then neighbours.
-    /// When everything is current, drop pages far from the viewport.
+    fn onRendered(ctx: ?*anyopaque, job: *render.Job, tex: ?*c.GdkTexture) void {
+        const self: *Viewer = @ptrCast(@alignCast(ctx));
+        if (job.page >= self.cache.len or self.cache[job.page].job != job) return;
+        self.cache[job.page].job = null;
+        self.setPage(job.page, tex, job.px, job.recolor);
+        self.scheduleRender();
+    }
+
+    fn dropPage(self: *Viewer, i: usize) void {
+        const e = &self.cache[i];
+        if (e.job) |j| render.cancel(j);
+        if (e.texture) |t| c.g_object_unref(t);
+        e.* = .{};
+    }
+
+    /// Queue the visible pages, then their neighbours, and drop pages far
+    /// from the viewport.
     fn onRenderIdle(data: ?*anyopaque) callconv(.c) c.gboolean {
         const self: *Viewer = @ptrCast(@alignCast(data));
+        self.render_id = 0;
+        if (self.lay == null) return 0;
         const n = self.pageCount();
         const r = self.visibleRange();
         var i = r[0];
-        while (i <= r[1]) : (i += 1) if (self.needsRender(i)) {
-            self.renderPage(i);
-            return 1;
-        };
-        if (r[1] + 1 < n and self.needsRender(r[1] + 1)) {
-            self.renderPage(r[1] + 1);
-            return 1;
-        }
-        if (r[0] > 0 and self.needsRender(r[0] - 1)) {
-            self.renderPage(r[0] - 1);
-            return 1;
-        }
-        for (self.cache, 0..) |*e, k| if (e.surface != null and (k + 2 < r[0] or k > r[1] + 2)) {
-            c.cairo_surface_destroy(e.surface.?);
-            e.* = .{};
-        };
-        self.render_id = 0;
+        while (i <= r[1]) : (i += 1) if (self.needsRender(i)) self.requestPage(i, 0);
+        if (r[1] + 1 < n and self.needsRender(r[1] + 1)) self.requestPage(r[1] + 1, 1);
+        if (r[0] > 0 and self.needsRender(r[0] - 1)) self.requestPage(r[0] - 1, 1);
+        for (0..self.cache.len) |k| if (k + 2 < r[0] or k > r[1] + 2) self.dropPage(k);
         return 0;
     }
 
-    fn onDraw(_: ?*anyopaque, cr: *c.cairo_t, _: c_int, _: c_int, data: ?*anyopaque) callconv(.c) void {
-        const self: *Viewer = @ptrCast(@alignCast(data));
-        if (c.gtk_widget_get_native(self.area)) |native| {
-            if (c.gtk_native_get_surface(native)) |surface| {
-                const dev = c.gdk_surface_get_scale(surface);
-                if (dev > 0 and dev != self.dev) {
-                    self.dev = dev;
-                    self.scheduleRender();
-                }
-            }
+    fn onSnapshot(ctx: ?*anyopaque, sn: *c.GtkSnapshot) void {
+        const self: *Viewer = @ptrCast(@alignCast(ctx));
+        const dev = canvas.deviceScale(self.area);
+        if (dev != self.dev) {
+            self.dev = dev;
+            self.scheduleRender();
         }
-        self.draw(cr);
+        self.snapshot(sn);
     }
 
-    fn draw(self: *Viewer, cr: *c.cairo_t) void {
-        setRgb(cr, if (self.dark) config.current.background_dark else config.current.background_light, 1);
-        c.cairo_paint(cr);
+    /// Pages are textures that GTK draws on the GPU; cairo draws only the
+    /// overlays, in boxes around them.
+    fn snapshot(self: *Viewer, sn: *c.GtkSnapshot) void {
+        const bg = if (self.dark) config.current.background_dark else config.current.background_light;
+        canvas.fill(sn, canvas.rgba(bg, 1), 0, 0, self.view_w, self.view_h);
         const lay = self.lay orelse return;
         const s = self.scale;
         const d = self.dev;
+        const view = [4]f64{ 0, 0, self.view_w, self.view_h };
         const r = self.visibleRange();
         var i = r[0];
         while (i <= r[1]) : (i += 1) {
@@ -1010,34 +1063,72 @@ pub const Viewer = struct {
             const y0 = snap(top, d);
             const w = snap(left + lay.width(i, s), d) - x0;
             const h = snap(top + lay.height(i, s), d) - y0;
-            drawShadow(cr, x0, y0, w, h, self.dark);
+            const page_box = [4]f64{ x0, y0, w, h };
+            canvas.shadow(sn, x0, y0, w, h, self.dark);
 
-            const e = self.cache[i];
-            if (e.surface) |surf| {
-                c.cairo_save(cr);
-                c.cairo_rectangle(cr, x0, y0, w, h);
-                c.cairo_clip(cr);
-                c.cairo_translate(cr, x0, y0);
-                const k = s / e.px;
-                c.cairo_scale(cr, k, k);
-                c.cairo_set_source_surface(cr, surf, 0, 0);
-                c.cairo_pattern_set_filter(c.cairo_get_source(cr), c.CAIRO_FILTER_GOOD);
-                c.cairo_paint(cr);
-                c.cairo_restore(cr);
-            } else {
-                const paper = if (self.recolor) document.night_paper else [3]u8{ 255, 255, 255 };
-                c.cairo_set_source_rgb(cr, rgb(paper[0]), rgb(paper[1]), rgb(paper[2]));
-                c.cairo_rectangle(cr, x0, y0, w, h);
-                c.cairo_fill(cr);
+            // Highlights multiply with the page so text stays crisp.
+            const marks = if (self.recolor) null else self.overlayBounds(i, left, top, page_box, .multiply);
+            canvas.pushClip(sn, x0, y0, w, h);
+            if (marks != null) c.gtk_snapshot_push_blend(sn, c.GSK_BLEND_MODE_MULTIPLY);
+            self.drawPaper(sn, i, page_box);
+            if (marks) |m| {
+                c.gtk_snapshot_pop(sn);
+                if (canvas.intersect(m, view)) |v| if (canvas.cairo(sn, v[0], v[1], v[2], v[3])) |cr| {
+                    self.drawAnnots(cr, i, left, top, .multiply);
+                    c.cairo_destroy(cr);
+                };
+                c.gtk_snapshot_pop(sn);
             }
-            self.drawAnnots(cr, i, left, top);
+            c.gtk_snapshot_pop(sn);
+
+            const b = self.overlayBounds(i, left, top, page_box, .normal) orelse continue;
+            const v = canvas.intersect(b, view) orelse continue;
+            const cr = canvas.cairo(sn, v[0], v[1], v[2], v[3]) orelse continue;
+            defer c.cairo_destroy(cr);
+            self.drawAnnots(cr, i, left, top, .normal);
             self.drawMatches(cr, i, left, top);
             self.drawSelection(cr, i, left, top);
             self.drawHints(cr, i, left, top);
             if (self.drag_mode == .ink and self.stroke_page == i)
                 drawStroke(cr, self.stroke.items, left, top, s, annotations.colorFor(.ink, self.color_idx));
         }
-        self.drawScrollbar(cr, lay);
+        self.drawScrollbar(sn, lay);
+    }
+
+    fn drawPaper(self: *const Viewer, sn: *c.GtkSnapshot, i: usize, box: [4]f64) void {
+        const e = self.cache[i];
+        if (e.texture) |tex| return canvas.texture(sn, tex, box[0], box[1], self.scale / e.px, self.dev);
+        const paper: u32 = if (self.recolor) @as(u32, document.night_paper[0]) << 16 | @as(u32, document.night_paper[1]) << 8 | document.night_paper[2] else 0xffffff;
+        canvas.fill(sn, canvas.rgba(paper, 1), box[0], box[1], box[2], box[3]);
+    }
+
+    /// The box, in widget pixels, around what a layer draws on a page, or
+    /// null when it draws nothing there.
+    fn overlayBounds(self: *const Viewer, page: usize, left: f64, top: f64, page_box: [4]f64, layer: Layer) ?[4]f64 {
+        const s = self.scale;
+        const pad: f64 = 16;
+        const whole = [4]f64{ page_box[0] - pad, page_box[1] - pad, page_box[2] + 2 * pad, page_box[3] + 2 * pad };
+        var b: canvas.Bounds = .{};
+        if (self.store) |store| for (store.items.items) |a| {
+            if (a.page != page or self.editing == a.id) continue;
+            const day_mark = a.kind == .highlight and !self.recolor;
+            switch (layer) {
+                .multiply => if (!day_mark) continue,
+                .normal => if (day_mark and a.contents.len == 0 and self.selected != a.id) continue,
+            }
+            if (self.drag_id == a.id and (self.drag_mode == .move or self.drag_mode == .resize)) return whole;
+            const r = a.bounds();
+            b.add(left + r.x1 * s, top + r.y1 * s, left + r.x2 * s, top + r.y2 * s);
+            // Note icons keep a minimum size on screen.
+            if (a.kind == .note) b.add(left + r.x1 * s, top + r.y1 * s, left + r.x1 * s + 14, top + r.y1 * s + 15);
+        };
+        if (layer == .normal) {
+            for (self.matches.items) |m| if (m.page == page) b.add(left + m.x1 * s, top + m.y1 * s, left + m.x2 * s, top + m.y2 * s);
+            if (self.sel) |sel| if (sel.page == page) return whole;
+            if (self.drag_mode == .ink and self.stroke_page == page) return whole;
+            if (self.mode == .hint) for (self.hints.items) |h| if (h.page == page) return whole;
+        }
+        return b.get(pad);
     }
 
     fn drawMatches(self: *Viewer, cr: *c.cairo_t, page: usize, left: f64, top: f64) void {
@@ -1063,16 +1154,14 @@ pub const Viewer = struct {
         }
     }
 
-    fn drawScrollbar(self: *Viewer, cr: *c.cairo_t, lay: layout.Layout) void {
+    fn drawScrollbar(self: *Viewer, sn: *c.GtkSnapshot, lay: layout.Layout) void {
         const ch = lay.contentHeight(self.scale);
         if (self.bar_alpha <= 0 or ch <= self.view_h) return;
         const thumb = @max(36, self.view_h * self.view_h / ch);
         const avail = self.view_h - thumb - 8;
         const y = 4 + avail * std.math.clamp(self.y / (ch - self.view_h), 0, 1);
-        roundedRect(cr, self.view_w - 10, y, 6, thumb, 3);
         const g: f64 = if (self.dark) 1 else 0;
-        c.cairo_set_source_rgba(cr, g, g, g, 0.42 * self.bar_alpha);
-        c.cairo_fill(cr);
+        canvas.fillRounded(sn, canvas.rgbaF(g, g, g, 0.42 * self.bar_alpha), self.view_w - 10, y, 6, thumb, 3);
     }
 
     // ----- search -----
@@ -1197,10 +1286,13 @@ pub const Viewer = struct {
 
     // ----- GTK callbacks -----
 
-    fn onResize(_: ?*anyopaque, w: c_int, h: c_int, data: ?*anyopaque) callconv(.c) void {
-        const self: *Viewer = @ptrCast(@alignCast(data));
-        self.view_w = @floatFromInt(w);
-        self.view_h = @floatFromInt(h);
+    fn onResize(ctx: ?*anyopaque, w: c_int, h: c_int) void {
+        const self: *Viewer = @ptrCast(@alignCast(ctx));
+        const fw: f64 = @floatFromInt(w);
+        const fh: f64 = @floatFromInt(h);
+        if (fw == self.view_w and fh == self.view_h and self.pending == null) return;
+        self.view_w = fw;
+        self.view_h = fh;
         if (self.lay == null) return;
         if (self.pending) |st| {
             self.pending = null;
@@ -1514,18 +1606,24 @@ pub fn setRgb(cr: *c.cairo_t, color: u32, alpha: f64) void {
     c.cairo_set_source_rgba(cr, rgb(@truncate(color >> 16)), rgb(@truncate(color >> 8)), rgb(@truncate(color)), alpha);
 }
 
-pub fn drawAnnot(cr: *c.cairo_t, a: annotations.Annot, left: f64, top: f64, s: f64, night: bool) void {
+/// Draw the part of an annotation that belongs to layer. Day highlights
+/// go in the multiply layer, whose drawing the caller multiplies with
+/// the page so text stays crisp; night pages are dark, so night
+/// highlights are blended normally.
+pub fn drawAnnot(cr: *c.cairo_t, a: annotations.Annot, left: f64, top: f64, s: f64, night: bool, layer: Layer) void {
+    const day_mark = a.kind == .highlight and !night;
+    if (layer == .multiply) {
+        if (!day_mark) return;
+        setRgb(cr, a.color, config.current.highlight_opacity);
+        for (a.rects) |r| c.cairo_rectangle(cr, left + r.x1 * s, top + r.y1 * s, (r.x2 - r.x1) * s, (r.y2 - r.y1) * s);
+        c.cairo_fill(cr);
+        return;
+    }
     switch (a.kind) {
-        .highlight => {
-            c.cairo_save(cr);
-            // Multiply keeps the text crisp on paper; night pages are dark, so blend instead.
-            if (night) setRgb(cr, a.color, config.current.night_highlight_opacity) else {
-                c.cairo_set_operator(cr, c.CAIRO_OPERATOR_MULTIPLY);
-                setRgb(cr, a.color, config.current.highlight_opacity);
-            }
+        .highlight => if (night) {
+            setRgb(cr, a.color, config.current.night_highlight_opacity);
             for (a.rects) |r| c.cairo_rectangle(cr, left + r.x1 * s, top + r.y1 * s, (r.x2 - r.x1) * s, (r.y2 - r.y1) * s);
             c.cairo_fill(cr);
-            c.cairo_restore(cr);
         },
         .underline, .strikeout => {
             setRgb(cr, a.color, 1);
@@ -1604,17 +1702,6 @@ pub fn roundedRect(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, r: f64) void 
     c.cairo_arc(cr, x + r, y + h - r, r, pi / 2, pi);
     c.cairo_arc(cr, x + r, y + r, r, pi, 3 * pi / 2);
     c.cairo_close_path(cr);
-}
-
-/// Soft layered shadow under a page.
-pub fn drawShadow(cr: *c.cairo_t, x: f64, y: f64, w: f64, h: f64, dark: bool) void {
-    const base: f64 = if (dark) 0.22 else 0.07;
-    var k: f64 = 1;
-    while (k <= 6) : (k += 1) {
-        roundedRect(cr, x - k, y - k + 2, w + 2 * k, h + 2 * k, k + 1);
-        c.cairo_set_source_rgba(cr, 0, 0, 0, base / k);
-        c.cairo_fill(cr);
-    }
 }
 
 test "viewer api compiles" {
