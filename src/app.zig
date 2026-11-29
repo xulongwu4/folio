@@ -447,6 +447,8 @@ const Pane = struct {
     ft_btns: [4]*c.GtkWidget,
     /// Thinner and thicker buttons of annot_pop, shown for drawings.
     width_btns: [2]*c.GtkWidget,
+    /// The note of the annotation, shown above the annot_pop buttons.
+    annot_note: *c.GtkLabel,
     /// Floating toolbar of draw mode.
     draw_bar: *c.GtkRevealer,
     tool_btns: [tool_count]*c.GtkToggleButton,
@@ -507,7 +509,19 @@ const Pane = struct {
             actionButton(annot_box, null, label, tip, 7 + i, &onAnnotAction, self);
             width_btns[i] = c.gtk_widget_get_last_child(annot_box).?;
         }
-        const annot_pop = makePopover(viewer.area, annot_box, false);
+        const annot_note: *c.GtkLabel = @ptrCast(@alignCast(c.gtk_label_new(null)));
+        gtk.addClass(annot_note, "annot-pop-note");
+        c.gtk_label_set_xalign(annot_note, 0);
+        c.gtk_label_set_wrap(annot_note, 1);
+        c.gtk_label_set_wrap_mode(annot_note, c.PANGO_WRAP_WORD_CHAR);
+        c.gtk_label_set_max_width_chars(annot_note, 44);
+        c.gtk_label_set_lines(annot_note, 12);
+        c.gtk_label_set_ellipsize(annot_note, c.PANGO_ELLIPSIZE_END);
+        c.gtk_widget_set_visible(@ptrCast(@alignCast(annot_note)), 0);
+        const annot_col = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0);
+        c.gtk_box_append(@ptrCast(@alignCast(annot_col)), @ptrCast(@alignCast(annot_note)));
+        c.gtk_box_append(@ptrCast(@alignCast(annot_col)), annot_box);
+        const annot_pop = makePopover(viewer.area, annot_col, false);
 
         // Floating toolbar of draw mode: tools, colors, width.
         const draw_box = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 2);
@@ -710,6 +724,7 @@ const Pane = struct {
             .ft_id = ft_counter,
             .ft_btns = ft_btns,
             .width_btns = width_btns,
+            .annot_note = annot_note,
             .draw_bar = draw_bar,
             .tool_btns = tool_btns,
             .draw_swatches = draw_swatches,
@@ -1510,7 +1525,10 @@ const Pane = struct {
             if (v.selectionPoint()) |pt| pointTo(self.sel_pop, .{ pt[0], pt[1], 1, 1 });
         }
         if (v.selectedAnnot()) |id| {
-            if (isVisible(self.annot_pop)) if (v.annotWidgetRect(id)) |r| pointTo(self.annot_pop, r);
+            if (isVisible(self.annot_pop)) {
+                self.syncAnnotNote(id);
+                if (v.annotWidgetRect(id)) |r| pointTo(self.annot_pop, r);
+            }
         } else c.gtk_popover_popdown(self.annot_pop);
         switch (self.note_target) {
             .none => {},
@@ -1679,6 +1697,18 @@ const Pane = struct {
         _ = c.gtk_widget_grab_focus(self.viewer.area);
     }
 
+    /// Show the note of an annotation at the top of annot_pop. Text
+    /// boxes show their text on the page instead.
+    fn syncAnnotNote(self: *Pane, id: u64) void {
+        const a = self.store().get(id);
+        const body: []const u8 = if (a) |x| (if (x.kind == .freetext) "" else std.mem.trim(u8, x.contents, " \t\r\n")) else "";
+        c.gtk_widget_set_visible(@ptrCast(@alignCast(self.annot_note)), @intFromBool(body.len > 0));
+        if (body.len == 0) return;
+        const z = gpa.dupeSentinel(u8, body, 0) catch return;
+        defer gpa.free(z);
+        c.gtk_label_set_text(self.annot_note, z.ptr);
+    }
+
     fn onAnnotClicked(ctx: ?*anyopaque, id: u64, wx: f64, wy: f64) void {
         const self = from(ctx);
         const kind: ?annotations.Kind = if (self.store().get(id)) |a| a.kind else null;
@@ -1686,6 +1716,7 @@ const Pane = struct {
         const is_drawing = if (kind) |k| k.drawing() else false;
         for (self.ft_btns) |b| c.gtk_widget_set_visible(b, @intFromBool(is_text));
         for (self.width_btns) |b| c.gtk_widget_set_visible(b, @intFromBool(is_drawing));
+        self.syncAnnotNote(id);
         pointTo(self.annot_pop, self.viewer.annotWidgetRect(id) orelse .{ wx, wy, 1, 1 });
         c.gtk_popover_popup(self.annot_pop);
         _ = c.gtk_widget_grab_focus(self.viewer.area);

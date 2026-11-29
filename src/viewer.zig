@@ -242,6 +242,8 @@ pub const Viewer = struct {
         const motion = c.gtk_event_controller_motion_new();
         gtk.connect(motion, "motion", &onMotion, self);
         c.gtk_widget_add_controller(area, motion);
+        c.gtk_widget_set_has_tooltip(area, 1);
+        gtk.connect(area, "query-tooltip", &onQueryTooltip, self);
 
         const drag = c.gtk_gesture_drag_new();
         self.drag_gesture = @ptrCast(@alignCast(drag));
@@ -606,6 +608,52 @@ pub const Viewer = struct {
         const p0 = self.toWidget(a.page, b.x1, b.y1);
         const p1 = self.toWidget(a.page, b.x2, b.y2);
         return .{ p0[0], p0[1], @max(1, p1[0] - p0[0]), @max(1, p1[1] - p0[1]) };
+    }
+
+    /// The topmost annotation under a widget point that carries a note
+    /// to show in a tooltip. Text boxes show their text on the page.
+    fn noteAt(self: *const Viewer, wx: f64, wy: f64) ?*const annotations.Annot {
+        const store = self.store orelse return null;
+        const pp = self.pageAtPoint(wx, wy) orelse return null;
+        var i = store.items.items.len;
+        while (i > 0) {
+            i -= 1;
+            const a = &store.items.items[i];
+            if (a.page != pp.page or a.kind == .freetext or a.contents.len == 0) continue;
+            if (a.hit(pp.x, pp.y)) return a;
+        }
+        return null;
+    }
+
+    /// Show the note of the annotation under the pointer, or of the
+    /// selected annotation when the tooltip comes from the keyboard.
+    fn onQueryTooltip(_: ?*anyopaque, x: c_int, y: c_int, keyboard: c.gboolean, tip: ?*c.GtkTooltip, data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        if (self.drag_mode != .none or self.mode == .draw or self.mode == .hint or self.editing != null) return 0;
+        // A popover over the page already shows what it needs.
+        var child = c.gtk_widget_get_first_child(self.area);
+        while (child) |ch| : (child = c.gtk_widget_get_next_sibling(ch)) {
+            if (c.g_type_check_instance_is_a(@ptrCast(ch), c.gtk_popover_get_type()) != 0 and c.gtk_widget_get_visible(ch) != 0) return 0;
+        }
+        const a: *const annotations.Annot = if (keyboard != 0) blk: {
+            const id = self.selected orelse return 0;
+            const sel = self.store.?.get(id) orelse return 0;
+            if (sel.kind == .freetext or sel.contents.len == 0) return 0;
+            break :blk sel;
+        } else self.noteAt(@floatFromInt(x), @floatFromInt(y)) orelse return 0;
+        const z = self.gpa.dupeSentinel(u8, a.contents, 0) catch return 0;
+        defer self.gpa.free(z);
+        c.gtk_tooltip_set_text(tip, z.ptr);
+        if (self.annotWidgetRect(a.id)) |r| {
+            const rect = c.GdkRectangle{
+                .x = @intFromFloat(std.math.clamp(@floor(r[0]), -1e5, 1e5)),
+                .y = @intFromFloat(std.math.clamp(@floor(r[1]), -1e5, 1e5)),
+                .width = @intFromFloat(std.math.clamp(@ceil(r[2]), 1, 1e5)),
+                .height = @intFromFloat(std.math.clamp(@ceil(r[3]), 1, 1e5)),
+            };
+            c.gtk_tooltip_set_tip_area(tip, &rect);
+        }
+        return 1;
     }
 
     fn annotAt(self: *const Viewer, pp: PagePoint) ?u64 {
