@@ -110,3 +110,9 @@ button.swatch:hover {
   padding: 3px 10px;
   font-size: 0.85em;
 }
+
+/* Sidebar tabs: keep a gap between each icon and its label, which some
+   themes remove. */
+.side-switcher button.toggle > stack > box.wide {
+  border-spacing: 6px;
+}

@@ -1717,6 +1717,7 @@ const Reader = struct {
         const switcher = c.adw_view_switcher_new();
         c.adw_view_switcher_set_stack(@ptrCast(@alignCast(switcher)), side_stack);
         c.adw_view_switcher_set_policy(@ptrCast(@alignCast(switcher)), c.ADW_VIEW_SWITCHER_POLICY_WIDE);
+        gtk.addClass(switcher, "side-switcher");
         const side_view = c.adw_toolbar_view_new();
         const side_header = c.adw_header_bar_new();
         c.adw_header_bar_set_title_widget(@ptrCast(@alignCast(side_header)), switcher);
