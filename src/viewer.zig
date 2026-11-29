@@ -2038,19 +2038,21 @@ fn drawNoteFlag(cr: *c.cairo_t, a: annotations.Annot, left: f64, top: f64, s: f6
     c.cairo_line_to(cr, x + out, y - out);
     c.cairo_line_to(cr, x + out, y + f - out);
     c.cairo_close_path(cr);
-    // A soft shadow, then the tab with a light rim for dark pages.
-    c.cairo_save(cr);
-    c.cairo_translate(cr, 0, @min(1, f * 0.06));
-    c.cairo_set_source_rgba(cr, 0, 0, 0, 0.25);
-    c.cairo_fill_preserve(cr);
-    c.cairo_restore(cr);
+    // The tab with a light rim for dark pages, painted as one translucent
+    // layer so the text under it stays readable.
+    c.cairo_push_group(cr);
     setRgb(cr, color, 1);
     c.cairo_fill_preserve(cr);
     c.cairo_set_line_join(cr, c.CAIRO_LINE_JOIN_ROUND);
     c.cairo_set_line_width(cr, @min(1, f * 0.06));
     c.cairo_set_source_rgba(cr, 1, 1, 1, 0.7);
     c.cairo_stroke(cr);
+    c.cairo_pop_group_to_source(cr);
+    c.cairo_paint_with_alpha(cr, note_flag_alpha);
 }
+
+/// Opacity of the note flag.
+const note_flag_alpha = 0.55;
 
 /// Freehand strokes, painted at alpha as one layer so overlaps do not
 /// darken.
