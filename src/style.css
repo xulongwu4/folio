@@ -30,6 +30,32 @@
   color: rgb(255 255 255 / 55%);
 }
 
+/* Toasts: the same dark look as the command bar and the page pill,
+   whatever the GTK theme does with them. */
+toast,
+toast:backdrop {
+  padding: 6px 6px 6px 18px;
+  border-radius: 999px;
+  background-color: rgb(30 30 36 / 94%);
+  color: rgb(255 255 255 / 92%);
+  box-shadow: 0 0 0 1px rgb(255 255 255 / 6%), 0 2px 4px rgb(0 0 0 / 14%), 0 10px 32px rgb(0 0 0 / 30%);
+}
+
+toast label,
+toast:backdrop label {
+  color: inherit;
+}
+
+toast button.circular.flat.image-button {
+  color: rgb(255 255 255 / 70%);
+}
+
+toast button.circular.flat.image-button:hover {
+  color: white;
+  background-color: rgb(255 255 255 / 12%);
+  outline-color: transparent;
+}
+
 .page-pill {
   padding: 5px 14px;
   border-radius: 999px;
