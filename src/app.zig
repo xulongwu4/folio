@@ -2522,13 +2522,8 @@ const Reader = struct {
         if (book.store.dirty) len += (std.fmt.bufPrint(buf[len..], "  \u{00b7}  Edited", .{}) catch @as([]u8, buf[0..0])).len;
         buf[@min(len, buf.len - 1)] = 0;
         c.adw_window_title_set_subtitle(self.title, &buf);
-        // The tab's tooltip carries the status when the tabs replace the title.
-        if (p.tab) |t| {
-            const esc = c.g_markup_escape_text(book.title, -1);
-            defer c.g_free(esc);
-            var tip: [640]u8 = undefined;
-            c.adw_tab_page_set_tooltip(t, gtk.printZ(&tip, "{s}\n{s}", .{ gtk.cstr(esc), buf[0..@min(len, buf.len - 1)] }));
-        }
+        // The document name is on the tab itself, so the tooltip shows only the status.
+        if (p.tab) |t| c.adw_tab_page_set_tooltip(t, &buf);
     }
 
     /// Move the tab bar into the header bar, in place of the title, when
