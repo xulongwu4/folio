@@ -55,6 +55,7 @@ pub const PageText = struct {
             ch.* = .{ .rect = rects[i], .cp = cps[i], .line = line };
             if (cps[i] == '\n') line += 1;
         }
+        trimLineOverlaps(chars);
         return .{ .chars = chars };
     }
 
@@ -264,6 +265,39 @@ pub const PageText = struct {
     }
 };
 
+/// Glyph boxes span the font's full ascent and descent, so the boxes of
+/// consecutive lines often overlap. Split each such overlap at its middle
+/// so that the highlights of consecutive lines meet without overlapping.
+fn trimLineOverlaps(chars: []Char) void {
+    var prev: ?Rect = null;
+    var prev_lo: usize = 0;
+    var prev_hi: usize = 0;
+    var lo: usize = 0;
+    while (lo < chars.len) {
+        var hi = lo;
+        var box: ?Rect = null;
+        while (hi < chars.len and chars[hi].line == chars[lo].line) : (hi += 1) {
+            const r = chars[hi].rect;
+            if (chars[hi].cp == '\n' or r.x2 <= r.x1) continue;
+            box = if (box) |b| b.unite(r) else r;
+        }
+        if (box) |*b| {
+            // Trim only when this line lies below the previous one, shares
+            // columns with it, and neither center is inside the other box.
+            if (prev) |p| if (b.x1 < p.x2 and p.x1 < b.x2 and b.y1 < p.y2 and p.centerY() <= b.y1 and b.centerY() >= p.y2) {
+                const mid = (p.y2 + b.y1) / 2;
+                for (chars[prev_lo..prev_hi]) |*ch| ch.rect.y2 = @max(ch.rect.y1, @min(ch.rect.y2, mid));
+                for (chars[lo..hi]) |*ch| ch.rect.y1 = @min(ch.rect.y2, @max(ch.rect.y1, mid));
+                b.y1 = mid;
+            };
+            prev = b.*;
+            prev_lo = lo;
+            prev_hi = hi;
+        }
+        lo = hi;
+    }
+}
+
 const max_snippet = 200;
 
 fn collapse(gpa: std.mem.Allocator, cps: []const u21) ![]u8 {
@@ -390,6 +424,27 @@ test "words, quads and snippets" {
     starts.clearRetainingCapacity();
     try t.wordStarts(gpa, .{ .x1 = 0, .y1 = 0, .x2 = 1000, .y2 = 11 }, 1000, 0, &starts);
     try std.testing.expectEqualSlices(u32, &.{0}, starts.items);
+}
+
+test "boxes of consecutive lines do not overlap" {
+    const gpa = std.testing.allocator;
+    // Glyph boxes 14 high on a 12-point line pitch overlap by 2.
+    const cps = [_]u21{ 'a', 'b', '\n', 'c', 'd' };
+    const rects = [_]Rect{
+        .{ .x1 = 0, .y1 = 0, .x2 = 6, .y2 = 14 },
+        .{ .x1 = 6, .y1 = 0, .x2 = 12, .y2 = 14 },
+        .{ .x1 = 12, .y1 = 0, .x2 = 12, .y2 = 14 },
+        .{ .x1 = 0, .y1 = 12, .x2 = 6, .y2 = 26 },
+        .{ .x1 = 6, .y1 = 12, .x2 = 12, .y2 = 26 },
+    };
+    var t = try PageText.init(gpa, &cps, &rects);
+    defer t.deinit(gpa);
+    var q: std.ArrayList(Rect) = .empty;
+    defer q.deinit(gpa);
+    try t.quads(gpa, 0, 4, &q);
+    try std.testing.expectEqual(@as(usize, 2), q.items.len);
+    try std.testing.expectEqual(Rect{ .x1 = 0, .y1 = 0, .x2 = 12, .y2 = 13 }, q.items[0]);
+    try std.testing.expectEqual(Rect{ .x1 = 0, .y1 = 13, .x2 = 12, .y2 = 26 }, q.items[1]);
 }
 
 test "hint labels" {
