@@ -1,10 +1,11 @@
-//! Background page rendering. Each document gets a worker thread with its
-//! own poppler document, so pages render while the interface keeps
+//! Background page rendering. Each document gets a worker thread with
+//! its own copy of the document, so pages render while the interface keeps
 //! running. Finished pages come back to the main thread as GdkTextures.
 const std = @import("std");
 const c = @import("c");
 const layout = @import("layout.zig");
 const document = @import("document.zig");
+const djvu = @import("djvu.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -37,18 +38,20 @@ pub const Renderer = struct {
     pool: *c.GThreadPool,
     seq: u64 = 0,
     closing: std.atomic.Value(bool) = .init(false),
+    kind: document.Kind,
     /// Used by the worker only.
     doc: ?*c.PopplerDocument = null,
+    djvu_doc: ?djvu.Doc = null,
     open_failed: bool = false,
 
     /// sizes must outlive the renderer.
-    pub fn create(file: *c.GFile, sizes: []const layout.Size) !*Renderer {
+    pub fn create(file: *c.GFile, kind: document.Kind, sizes: []const layout.Size) !*Renderer {
         const self = try gpa.create(Renderer);
         errdefer gpa.destroy(self);
-        // One thread: a poppler document must not be used concurrently.
+        // One thread: a document must not be used concurrently.
         const pool = c.g_thread_pool_new(&work, null, 1, 0, null) orelse return error.ThreadFailed;
         c.g_thread_pool_set_sort_function(pool, &compare, null);
-        self.* = .{ .file = @ptrCast(c.g_object_ref(file)), .sizes = sizes, .pool = pool };
+        self.* = .{ .file = @ptrCast(c.g_object_ref(file)), .kind = kind, .sizes = sizes, .pool = pool };
         return self;
     }
 
@@ -57,6 +60,7 @@ pub const Renderer = struct {
         self.closing.store(true, .release);
         c.g_thread_pool_free(self.pool, 0, 1);
         if (self.doc) |d| c.g_object_unref(d);
+        if (self.djvu_doc) |d| d.deinit();
         c.g_object_unref(self.file);
         gpa.destroy(self);
     }
@@ -84,6 +88,14 @@ pub const Renderer = struct {
     }
 
     fn render(self: *Renderer, job: *Job) ?*c.cairo_surface_t {
+        if (self.kind == .djvu) {
+            if (self.djvu_doc == null and !self.open_failed) {
+                self.djvu_doc = djvu.Doc.open(self.file) catch null;
+                self.open_failed = self.djvu_doc == null;
+            }
+            const d = self.djvu_doc orelse return null;
+            return d.renderPage(job.page, self.sizes[job.page], job.px);
+        }
         if (self.doc == null and !self.open_failed) {
             self.doc = c.poppler_document_new_from_gfile(self.file, null, null, null);
             self.open_failed = self.doc == null;

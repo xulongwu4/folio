@@ -18,6 +18,7 @@ test {
     _ = @import("text.zig");
     _ = @import("annotations.zig");
     _ = @import("document.zig");
+    _ = @import("djvu.zig");
     _ = @import("viewer.zig");
     _ = @import("pdfap.zig");
     _ = @import("config.zig");

@@ -652,7 +652,7 @@ const Pane = struct {
         const empty = c.adw_status_page_new();
         c.adw_status_page_set_icon_name(@ptrCast(@alignCast(empty)), "x-office-document-symbolic");
         c.adw_status_page_set_title(@ptrCast(@alignCast(empty)), "Open a Document");
-        c.adw_status_page_set_description(@ptrCast(@alignCast(empty)), "Press o to choose a PDF, or drop one here");
+        c.adw_status_page_set_description(@ptrCast(@alignCast(empty)), "Press o to choose a PDF or DjVu file, or drop one here");
         const empty_btn = c.gtk_button_new_with_label("Open Document…");
         gtk.addClass(empty_btn, "pill");
         gtk.addClass(empty_btn, "suggested-action");
@@ -2457,9 +2457,12 @@ const Reader = struct {
         defer c.g_object_unref(dialog);
         c.gtk_file_dialog_set_title(dialog, "Open Document");
         const filter = c.gtk_file_filter_new();
-        c.gtk_file_filter_set_name(filter, "PDF Documents");
+        c.gtk_file_filter_set_name(filter, "PDF and DjVu Documents");
         c.gtk_file_filter_add_mime_type(filter, "application/pdf");
         c.gtk_file_filter_add_suffix(filter, "pdf");
+        c.gtk_file_filter_add_mime_type(filter, "image/vnd.djvu");
+        c.gtk_file_filter_add_suffix(filter, "djvu");
+        c.gtk_file_filter_add_suffix(filter, "djv");
         const filters = c.g_list_store_new(c.gtk_file_filter_get_type());
         c.g_list_store_append(filters, filter);
         c.gtk_file_dialog_set_filters(dialog, @ptrCast(@alignCast(filters)));

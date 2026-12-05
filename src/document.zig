@@ -1,4 +1,5 @@
-//! Thin wrapper over poppler-glib: pages, outline, text search, rendering.
+//! Thin wrapper over poppler-glib, and djvulibre for DjVu files: pages,
+//! outline, text search, rendering.
 const std = @import("std");
 const c = @import("c");
 const layout = @import("layout.zig");
@@ -7,6 +8,7 @@ const annotations = @import("annotations.zig");
 const freetext = @import("freetext.zig");
 const pdfap = @import("pdfap.zig");
 const render = @import("render.zig");
+const djvu = @import("djvu.zig");
 const Annot = annotations.Annot;
 
 pub const OutlineItem = struct {
@@ -51,10 +53,27 @@ fn ownKind(annot: *c.PopplerAnnot) ?annotations.Kind {
     };
 }
 
+pub const Kind = enum { pdf, djvu };
+
+/// What file holds, from its first bytes.
+pub fn kindOf(file: *c.GFile) Kind {
+    const is = c.g_file_read(file, null, null) orelse return .pdf;
+    defer c.g_object_unref(is);
+    var head: [16]u8 = undefined;
+    var n: c.gsize = 0;
+    if (c.g_input_stream_read_all(@ptrCast(is), &head, head.len, &n, null, null) == 0) return .pdf;
+    return if (djvu.sniff(head[0..n])) .djvu else .pdf;
+}
+
 pub const Document = struct {
-    doc: *c.PopplerDocument,
+    backend: union(Kind) {
+        pdf: struct {
+            doc: *c.PopplerDocument,
+            pages: []*c.PopplerPage,
+        },
+        djvu: djvu.Doc,
+    },
     file: *c.GFile,
-    pages: []*c.PopplerPage,
     sizes: []layout.Size,
     /// Size of the file when it was opened. poppler saves by appending
     /// an update to these bytes.
@@ -63,6 +82,7 @@ pub const Document = struct {
     renderer: ?*render.Renderer = null,
 
     pub fn open(gpa: std.mem.Allocator, file: *c.GFile, err: *?*c.GError) !Document {
+        if (kindOf(file) == .djvu) return openDjvu(gpa, file, err);
         const doc = c.poppler_document_new_from_gfile(file, null, null, @ptrCast(err)) orelse return error.OpenFailed;
         errdefer c.g_object_unref(doc);
         const n: usize = @intCast(@max(0, c.poppler_document_get_n_pages(doc)));
@@ -83,30 +103,56 @@ pub const Document = struct {
             base_size = @intCast(@max(0, c.g_file_info_get_size(info)));
             c.g_object_unref(info);
         }
-        return .{ .doc = doc, .file = file, .pages = pages, .sizes = sizes, .base_size = base_size, .renderer = render.Renderer.create(file, sizes) catch null };
+        return .{ .backend = .{ .pdf = .{ .doc = doc, .pages = pages } }, .file = file, .sizes = sizes, .base_size = base_size, .renderer = render.Renderer.create(file, .pdf, sizes) catch null };
+    }
+
+    fn openDjvu(gpa: std.mem.Allocator, file: *c.GFile, err: *?*c.GError) !Document {
+        const d = djvu.Doc.open(file) catch |e| {
+            err.* = c.g_error_new_literal(c.g_io_error_quark(), c.G_IO_ERROR_FAILED, "Cannot read this DjVu file");
+            return e;
+        };
+        errdefer d.deinit();
+        const sizes = try gpa.alloc(layout.Size, d.pageCount());
+        for (sizes, 0..) |*s, i| s.* = d.pageSize(i);
+        _ = c.g_object_ref(file);
+        return .{ .backend = .{ .djvu = d }, .file = file, .sizes = sizes, .renderer = render.Renderer.create(file, .djvu, sizes) catch null };
     }
 
     pub fn deinit(self: *Document, gpa: std.mem.Allocator) void {
         if (self.renderer) |r| r.destroy();
-        for (self.pages) |p| c.g_object_unref(p);
-        gpa.free(self.pages);
+        switch (self.backend) {
+            .pdf => |p| {
+                for (p.pages) |page| c.g_object_unref(page);
+                gpa.free(p.pages);
+                c.g_object_unref(p.doc);
+            },
+            .djvu => |d| d.deinit(),
+        }
         gpa.free(self.sizes);
-        c.g_object_unref(self.doc);
         c.g_object_unref(self.file);
     }
 
     /// Document title, or the file name. Caller frees with g_free.
     pub fn title(self: Document) [*c]u8 {
-        const t = c.poppler_document_get_title(self.doc);
-        if (t != null and t[0] != 0) return t;
-        c.g_free(t);
+        if (self.backend == .pdf) {
+            const t = c.poppler_document_get_title(self.backend.pdf.doc);
+            if (t != null and t[0] != 0) return t;
+            c.g_free(t);
+        }
         return c.g_file_get_basename(self.file);
     }
 
     pub fn outline(self: Document, gpa: std.mem.Allocator) ![]OutlineItem {
         var items: std.ArrayList(OutlineItem) = .empty;
         errdefer freeItems(gpa, items.items);
-        const iter = c.poppler_index_iter_new(self.doc) orelse return items.toOwnedSlice(gpa);
+        const doc = switch (self.backend) {
+            .pdf => |p| p.doc,
+            .djvu => |d| {
+                try d.outline(gpa, &items);
+                return items.toOwnedSlice(gpa);
+            },
+        };
+        const iter = c.poppler_index_iter_new(doc) orelse return items.toOwnedSlice(gpa);
         defer c.poppler_index_iter_free(iter);
         try self.walk(gpa, iter, 0, &items);
         return items.toOwnedSlice(gpa);
@@ -156,11 +202,11 @@ pub const Document = struct {
         defer if (owned) |d| c.poppler_dest_free(d);
         var dest: *const Dest = @ptrCast(@alignCast(raw));
         if (dest.kind == c.POPPLER_DEST_NAMED) {
-            owned = c.poppler_document_find_dest(self.doc, dest.named_dest) orelse return;
+            owned = c.poppler_document_find_dest(self.backend.pdf.doc, dest.named_dest) orelse return;
             raw = owned.?;
             dest = @ptrCast(@alignCast(raw));
         }
-        if (dest.page_num < 1 or dest.page_num > self.pages.len) return;
+        if (dest.page_num < 1 or dest.page_num > self.sizes.len) return;
         const page: u32 = @intCast(dest.page_num - 1);
         item.page = page;
         if (dest.changeTop()) {
@@ -179,9 +225,13 @@ pub const Document = struct {
 
     /// Append all hits of needle on one page.
     pub fn find(self: Document, gpa: std.mem.Allocator, page: u32, needle: [*:0]const u8, case_sensitive: bool, out: *std.ArrayList(Match)) !void {
+        const pages = switch (self.backend) {
+            .pdf => |p| p.pages,
+            .djvu => return self.findInText(gpa, page, needle, case_sensitive, out),
+        };
         var opts: c.PopplerFindFlags = c.POPPLER_FIND_DEFAULT;
         if (case_sensitive) opts |= c.POPPLER_FIND_CASE_SENSITIVE;
-        const list = c.poppler_page_find_text_with_options(self.pages[page], needle, opts);
+        const list = c.poppler_page_find_text_with_options(pages[page], needle, opts);
         defer c.g_list_free_full(list, @ptrCast(&c.poppler_rectangle_free));
         const h = self.sizes[page].h;
         var it = list;
@@ -199,7 +249,10 @@ pub const Document = struct {
 
     /// The text layer of page i.
     pub fn pageText(self: Document, gpa: std.mem.Allocator, i: usize) !text.PageText {
-        const page = self.pages[i];
+        const page = switch (self.backend) {
+            .pdf => |p| p.pages[i],
+            .djvu => |d| return d.pageText(gpa, i),
+        };
         const raw = c.poppler_page_get_text(page);
         defer c.g_free(raw);
         var rects: [*c]c.PopplerRectangle = null;
@@ -224,6 +277,29 @@ pub const Document = struct {
         return text.PageText.init(gpa, cps.items, rs);
     }
 
+    /// Search the text layer of a page, for documents poppler does not read.
+    fn findInText(self: Document, gpa: std.mem.Allocator, page: u32, needle: [*:0]const u8, case_sensitive: bool, out: *std.ArrayList(Match)) !void {
+        const view = std.unicode.Utf8View.init(std.mem.span(needle)) catch return;
+        var cps: std.ArrayList(u21) = .empty;
+        defer cps.deinit(gpa);
+        var it = view.iterator();
+        while (it.nextCodepoint()) |cp| try cps.append(gpa, cp);
+        var t = try self.pageText(gpa, page);
+        defer t.deinit(gpa);
+        var rects: std.ArrayList(text.Rect) = .empty;
+        defer rects.deinit(gpa);
+        try t.find(gpa, cps.items, if (case_sensitive) &sameCase else &lowerCase, &rects);
+        for (rects.items) |r| try out.append(gpa, .{ .page = page, .x1 = r.x1, .y1 = r.y1, .x2 = r.x2, .y2 = r.y2 });
+    }
+
+    /// Render page i on this thread. See renderPage.
+    pub fn pageSurface(self: Document, i: usize, px_scale: f64) ?*c.cairo_surface_t {
+        return switch (self.backend) {
+            .pdf => |p| renderPage(p.pages[i], self.sizes[i], px_scale),
+            .djvu => |d| d.renderPage(i, self.sizes[i], px_scale),
+        };
+    }
+
     /// Size and modification time of the file, to detect outside changes.
     pub fn fingerprint(self: Document) annotations.Fingerprint {
         const info = c.g_file_query_info(self.file, "standard::size,time::modified", c.G_FILE_QUERY_INFO_NONE, null, null) orelse return .{};
@@ -233,7 +309,11 @@ pub const Document = struct {
 
     /// Append the annotations stored in the PDF that Folio can edit.
     pub fn importAnnots(self: Document, gpa: std.mem.Allocator, out: *std.ArrayList(Annot)) !void {
-        for (self.pages, 0..) |page, pi| {
+        const pages = switch (self.backend) {
+            .pdf => |p| p.pages,
+            .djvu => return,
+        };
+        for (pages, 0..) |page, pi| {
             const list = c.poppler_page_get_annot_mapping(page);
             defer c.poppler_page_free_annot_mapping(list);
             var txt: ?text.PageText = null;
@@ -354,6 +434,10 @@ pub const Document = struct {
     /// Save the annotations into the PDF, or into a copy at target.
     /// Returns false when text boxes were saved without their fonts.
     pub fn save(self: Document, gpa: std.mem.Allocator, items: []const Annot, target: ?*c.GFile, err: *?*c.GError) !bool {
+        if (self.backend == .djvu) {
+            err.* = c.g_error_new_literal(c.g_io_error_quark(), c.G_IO_ERROR_NOT_SUPPORTED, "DjVu files cannot hold annotations; Folio keeps them in its sidecar file");
+            return error.Unsupported;
+        }
         try self.applyAnnots(gpa, items);
         if (target) |t| if (c.g_file_equal(t, self.file) == 0) {
             try saveTo(self, t, err);
@@ -391,11 +475,12 @@ pub const Document = struct {
     fn saveTo(self: Document, file: *c.GFile, err: *?*c.GError) !void {
         const uri = c.g_file_get_uri(file);
         defer c.g_free(uri);
-        if (c.poppler_document_save(self.doc, uri, @ptrCast(err)) == 0) return error.SaveFailed;
+        if (c.poppler_document_save(self.backend.pdf.doc, uri, @ptrCast(err)) == 0) return error.SaveFailed;
     }
 
     fn applyAnnots(self: Document, gpa: std.mem.Allocator, items: []const Annot) !void {
-        for (self.pages) |page| {
+        const pdf = self.backend.pdf;
+        for (pdf.pages) |page| {
             const list = c.poppler_page_get_annot_mapping(page);
             defer c.poppler_page_free_annot_mapping(list);
             var it = list;
@@ -406,8 +491,8 @@ pub const Document = struct {
             }
         }
         for (items) |a| {
-            if (a.page >= self.pages.len) continue;
-            const page = self.pages[a.page];
+            if (a.page >= pdf.pages.len) continue;
+            const page = pdf.pages[a.page];
             const h = self.sizes[a.page].h;
             const b = if (a.kind.drawing()) a.extent() else a.bounds();
             var rect = c.PopplerRectangle{ .x1 = b.x1, .y1 = h - b.y2, .x2 = b.x2, .y2 = h - b.y1 };
@@ -425,16 +510,16 @@ pub const Document = struct {
                         _ = c.g_array_append_vals(quads, &q, 1);
                     }
                     break :blk switch (a.kind) {
-                        .highlight => c.poppler_annot_text_markup_new_highlight(self.doc, &rect, quads),
-                        .underline => c.poppler_annot_text_markup_new_underline(self.doc, &rect, quads),
-                        else => c.poppler_annot_text_markup_new_strikeout(self.doc, &rect, quads),
+                        .highlight => c.poppler_annot_text_markup_new_highlight(pdf.doc, &rect, quads),
+                        .underline => c.poppler_annot_text_markup_new_underline(pdf.doc, &rect, quads),
+                        else => c.poppler_annot_text_markup_new_strikeout(pdf.doc, &rect, quads),
                     } orelse continue;
                 },
-                .note => c.poppler_annot_text_new(self.doc, &rect) orelse continue,
-                .ink, .line, .arrow => c.poppler_annot_ink_new(self.doc, &rect) orelse continue,
-                .rect => c.poppler_annot_square_new(self.doc, &rect) orelse continue,
-                .ellipse => c.poppler_annot_circle_new(self.doc, &rect) orelse continue,
-                .freetext => c.poppler_annot_free_text_new(self.doc, &rect) orelse continue,
+                .note => c.poppler_annot_text_new(pdf.doc, &rect) orelse continue,
+                .ink, .line, .arrow => c.poppler_annot_ink_new(pdf.doc, &rect) orelse continue,
+                .rect => c.poppler_annot_square_new(pdf.doc, &rect) orelse continue,
+                .ellipse => c.poppler_annot_circle_new(pdf.doc, &rect) orelse continue,
+                .freetext => c.poppler_annot_free_text_new(pdf.doc, &rect) orelse continue,
             };
             defer c.g_object_unref(annot);
             var color = toPoppler(a.color);
@@ -494,6 +579,14 @@ pub const Document = struct {
         }
     }
 };
+
+fn sameCase(cp: u21) u21 {
+    return cp;
+}
+
+fn lowerCase(cp: u21) u21 {
+    return std.math.cast(u21, c.g_unichar_tolower(cp)) orelse cp;
+}
 
 fn toPoppler(color: u32) c.PopplerColor {
     return .{

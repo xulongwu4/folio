@@ -194,7 +194,7 @@ pub const Thumbs = struct {
     // ----- keyboard -----
 
     pub fn count(self: *const Thumbs) usize {
-        return if (self.doc) |d| d.pages.len else 0;
+        return if (self.doc) |d| d.sizes.len else 0;
     }
 
     pub fn columns(self: *const Thumbs) usize {
@@ -510,7 +510,7 @@ pub const Thumbs = struct {
             e.job = r.request(i, px, priority, self, &onRendered);
             if (e.job != null) return;
         }
-        const surf = document.renderPage(d.pages[i], d.sizes[i], px);
+        const surf = d.pageSurface(i, px);
         const tex = if (surf) |sf| render.textureOf(sf) else null;
         defer if (tex) |t| c.g_object_unref(t);
         self.setPage(i, tex, px);

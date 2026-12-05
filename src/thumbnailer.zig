@@ -2,14 +2,18 @@
 //! for file managers (see data/folio.thumbnailer).
 const std = @import("std");
 const c = @import("c");
+const document = @import("document.zig");
+const djvu = @import("djvu.zig");
 
-/// Render the first page of the PDF at input (a path or URI) to a PNG at
-/// output, scaled so the longer side is size pixels. Returns the exit code.
+/// Render the first page of the PDF or DjVu file at input (a path or URI)
+/// to a PNG at output, scaled so the longer side is size pixels. Returns
+/// the exit code.
 pub fn run(size_arg: []const u8, input: [*:0]const u8, output: [*:0]const u8) u8 {
     const size = std.fmt.parseInt(u32, size_arg, 10) catch return usage();
     if (size == 0 or size > 4096) return usage();
     const file = c.g_file_new_for_commandline_arg(input);
     defer c.g_object_unref(file);
+    if (document.kindOf(file.?) == .djvu) return runDjvu(file.?, size, input, output);
     var err: ?*c.GError = null;
     const doc = c.poppler_document_new_from_gfile(file, null, null, @ptrCast(&err)) orelse {
         std.log.err("cannot open {s}: {s}", .{ input, if (err) |e| std.mem.span(e.message) else "unknown error" });
@@ -37,6 +41,26 @@ pub fn run(size_arg: []const u8, input: [*:0]const u8, output: [*:0]const u8) u8
     c.cairo_scale(cr, scale, scale);
     c.poppler_page_render(page, cr);
     c.cairo_destroy(cr);
+    return writePng(surface, output);
+}
+
+fn runDjvu(file: *c.GFile, size: u32, input: [*:0]const u8, output: [*:0]const u8) u8 {
+    const d = djvu.Doc.open(file) catch {
+        std.log.err("cannot open {s}", .{input});
+        return 1;
+    };
+    defer d.deinit();
+    if (d.pageCount() == 0) {
+        std.log.err("{s} has no pages", .{input});
+        return 1;
+    }
+    const ps = d.pageSize(0);
+    const surface = d.renderPage(0, ps, @as(f64, @floatFromInt(size)) / @max(ps.w, ps.h)) orelse return 1;
+    defer c.cairo_surface_destroy(surface);
+    return writePng(surface, output);
+}
+
+fn writePng(surface: ?*c.cairo_surface_t, output: [*:0]const u8) u8 {
     if (c.cairo_surface_write_to_png(surface, output) != c.CAIRO_STATUS_SUCCESS) {
         std.log.err("cannot write {s}", .{output});
         return 1;

@@ -211,6 +211,21 @@ pub const PageText = struct {
         if (cur) |r| try out.append(gpa, r);
     }
 
+    /// Every hit of needle, as one rectangle per line it spans. Code points
+    /// are compared after fold; any space matches any space.
+    pub fn find(self: PageText, gpa: std.mem.Allocator, needle: []const u21, fold: *const fn (u21) u21, out: *std.ArrayList(Rect)) !void {
+        if (needle.len == 0) return;
+        var i: usize = 0;
+        next: while (i + needle.len <= self.chars.len) : (i += 1) {
+            for (needle, self.chars[i..][0..needle.len]) |n, ch| {
+                if (isSpace(n) and isSpace(ch.cp)) continue;
+                if (fold(n) != fold(ch.cp)) continue :next;
+            }
+            try self.quads(gpa, i, i + needle.len - 1, out);
+            i += needle.len - 1;
+        }
+    }
+
     /// Plain text of chars lo..hi with whitespace collapsed, at most 200 bytes.
     pub fn snippet(self: PageText, gpa: std.mem.Allocator, a: usize, b: usize) ![]u8 {
         if (self.chars.len == 0) return gpa.dupe(u8, "");
@@ -424,6 +439,33 @@ test "words, quads and snippets" {
     starts.clearRetainingCapacity();
     try t.wordStarts(gpa, .{ .x1 = 0, .y1 = 0, .x2 = 1000, .y2 = 11 }, 1000, 0, &starts);
     try std.testing.expectEqualSlices(u32, &.{0}, starts.items);
+}
+
+fn asciiLower(cp: u21) u21 {
+    return if (cp < 128) std.ascii.toLower(@intCast(cp)) else cp;
+}
+
+test "find" {
+    const gpa = std.testing.allocator;
+    var t = try testPage(gpa, "Big world big\nWorld");
+    defer t.deinit(gpa);
+    var q: std.ArrayList(Rect) = .empty;
+    defer q.deinit(gpa);
+    const needle = [_]u21{ 'b', 'i', 'g', ' ', 'w', 'o', 'r', 'l', 'd' };
+    try t.find(gpa, &needle, &asciiLower, &q);
+    // "Big world" on line one, and "big\nWorld" split over two lines.
+    try std.testing.expectEqual(@as(usize, 3), q.items.len);
+    try std.testing.expectEqual(Rect{ .x1 = 0, .y1 = 0, .x2 = 54, .y2 = 10 }, q.items[0]);
+    try std.testing.expectEqual(Rect{ .x1 = 60, .y1 = 0, .x2 = 78, .y2 = 10 }, q.items[1]);
+    try std.testing.expectEqual(Rect{ .x1 = 0, .y1 = 12, .x2 = 30, .y2 = 22 }, q.items[2]);
+    q.clearRetainingCapacity();
+    const exact = [_]u21{ 'b', 'i', 'g' };
+    try t.find(gpa, &exact, &struct {
+        fn f(cp: u21) u21 {
+            return cp;
+        }
+    }.f, &q);
+    try std.testing.expectEqual(@as(usize, 1), q.items.len);
 }
 
 test "boxes of consecutive lines do not overlap" {

@@ -1,9 +1,12 @@
 # Folio
 
-A keyboard-driven PDF reader written in Zig, on GTK4, libadwaita and Poppler.
+A keyboard-driven PDF and DjVu reader written in Zig, on GTK4, libadwaita,
+Poppler and DjVuLibre.
 
 ## Features
 
+- Opens DjVu files as well as PDFs, with the outline, search and text
+  selection from the DjVu hidden text layer. See [DjVu](#djvu).
 - Continuous scrolling with smooth animation, drop shadows and HiDPI rendering.
 - Pages render on a worker thread, with prefetching and a bounded page
   cache, so scrolling and zooming never wait for Poppler.
@@ -27,7 +30,8 @@ A keyboard-driven PDF reader written in Zig, on GTK4, libadwaita and Poppler.
 ## Requirements
 
 - Zig 0.17
-- GTK 4, libadwaita 1.5 or later, poppler-glib, and pkg-config
+- GTK 4, libadwaita 1.5 or later, poppler-glib, djvulibre (ddjvuapi), and pkg-config.
+  On Solus, install djvulibre-devel for the djvulibre headers.
 
 ## Build and run
 
@@ -90,10 +94,21 @@ section of the config file.
 `zig build --prefix ~/.local` also installs
 `share/thumbnailers/folio.thumbnailer`, which lets file managers that follow
 the freedesktop thumbnailer spec (Nautilus, Nemo, Caja and others) render
-PDF previews with `folio --thumbnail SIZE INPUT OUTPUT`. The preview shows
+PDF and DjVu previews with `folio --thumbnail SIZE INPUT OUTPUT`. The preview shows
 the first page with the annotations saved in the PDF. If another PDF
 thumbnailer, such as Evince's, is installed too, the file manager picks one
 of them. Clear `~/.cache/thumbnails` to make it render previews again.
+
+## DjVu
+
+Folio opens DjVu files with the same keys as PDFs. It reads the outline
+and the hidden text layer, so search, text selection and
+copying work when the file has a text layer. DjVu text is stored per word,
+so Folio splits each word evenly into characters.
+
+All annotation tools work on DjVu files, but DjVu cannot hold them: the
+sidecar file in ~/.local/state/folio/annotations/ is their only copy.
+Ctrl-s and :write report this instead of saving.
 
 ## Tabs and panes
 
@@ -315,8 +330,9 @@ Type ":" and then a command. Unique prefixes work, and Tab completes.
     src/render.zig     worker thread that renders pages into GPU textures
     src/thumbs.zig     thumbnail grid for the sidebar and the overview
     src/thumbnailer.zig  "folio --thumbnail" for file managers
-    src/document.zig   Poppler wrapper: pages, outline, search, rendering, recolor,
+    src/document.zig   Poppler and DjVu wrapper: pages, outline, search, rendering, recolor,
                        annotation import and export
+    src/djvu.zig       DjVuLibre wrapper: page sizes, rendering, hidden text, outline
     src/freetext.zig   text box layout, fonts and drawing
     src/pdfap.zig      text box appearance streams with embedded font subsets
     src/annotations.zig  annotation model, undo/redo store, JSON sidecar (tested)

@@ -1259,7 +1259,7 @@ pub const Viewer = struct {
             if (e.job != null) return;
         }
         // No render thread: render here.
-        const surf = document.renderPage(d.pages[i], d.sizes[i], px);
+        const surf = d.pageSurface(i, px);
         const tex = if (surf) |sf| render.textureOf(sf) else null;
         defer if (tex) |t| c.g_object_unref(t);
         self.setPage(i, tex, px);

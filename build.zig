@@ -4,7 +4,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // C headers for GTK4, libadwaita and poppler, translated into a Zig module.
+    // C headers for GTK4, libadwaita, poppler and djvulibre, translated into a Zig module.
     const c = b.addTranslateC(.{
         .root_source_file = b.path("src/c.h"),
         .target = target,
@@ -12,6 +12,7 @@ pub fn build(b: *std.Build) void {
     });
     c.linkSystemLibrary("libadwaita-1", .{});
     c.linkSystemLibrary("poppler-glib", .{});
+    c.linkSystemLibrary("ddjvuapi", .{});
     c.linkSystemLibrary("harfbuzz-subset", .{});
     const c_mod = c.createModule();
 

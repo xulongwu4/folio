@@ -1,4 +1,4 @@
 [Thumbnailer Entry]
 TryExec=folio
 Exec=folio --thumbnail %s %i %o
-MimeType=application/pdf;application/x-pdf;
+MimeType=application/pdf;application/x-pdf;image/vnd.djvu;image/vnd.djvu+multipage;image/x-djvu;
