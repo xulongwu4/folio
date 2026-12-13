@@ -67,6 +67,8 @@ pub const Action = union(enum) {
     help,
     quit,
     escape,
+    follow_link,
+    preview_link,
     visual,
     add_note,
     add_text,
@@ -126,6 +128,8 @@ pub const Id = enum {
     close_pane,
     quit,
     escape,
+    follow_link,
+    preview_link,
     visual,
     add_note,
     add_text,
@@ -196,6 +200,8 @@ pub fn defaultKeys(id: Id) []const u8 {
         .close_pane => "q <C-w>q <C-w>c",
         .quit => "<C-q>",
         .escape => "<Esc>",
+        .follow_link => "f",
+        .preview_link => "p",
         .visual => "v",
         .add_note => "c",
         .add_text => "T",
@@ -267,6 +273,8 @@ pub fn toAction(id: Id, n: u32, counted: bool) Action {
         .close_pane => .close_pane,
         .quit => .quit,
         .escape => .escape,
+        .follow_link => .follow_link,
+        .preview_link => .preview_link,
         .visual => .visual,
         .add_note => .add_note,
         .add_text => .add_text,
@@ -921,6 +929,8 @@ test "annotation keys" {
     try testing.expectEqual(Action{ .redo = 1 }, km.feed(.{ .char = 'r', .ctrl = true }).?);
     try testing.expectEqual(Action.write, km.feed(.{ .char = 's', .ctrl = true }).?);
     try testing.expectEqual(Action.visual, feedAll(&km, "v").?);
+    try testing.expectEqual(Action.follow_link, feedAll(&km, "f").?);
+    try testing.expectEqual(Action.preview_link, feedAll(&km, "p").?);
     try testing.expectEqual(Action.add_text, feedAll(&km, "T").?);
     try testing.expectEqual(Action.delete_annot, km.feed(.{ .special = .delete }).?);
     try testing.expectEqual(VisualAction{ .move = .word_next }, visualKey(.{ .char = 'w' }).?);

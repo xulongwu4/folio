@@ -28,6 +28,25 @@ pub const Match = struct {
     y2: f64,
 };
 
+/// A link on a page: its area in page points, with a top-left origin,
+/// and where it leads.
+pub const Link = struct {
+    rect: text.Rect,
+    target: Target,
+
+    pub const Target = union(enum) {
+        /// A place in this document; y is points below the top of the page.
+        goto: struct { page: u32, y: ?f64 },
+        /// An external address, owned by the link list.
+        uri: [:0]u8,
+    };
+};
+
+pub fn freeLinks(gpa: std.mem.Allocator, links: []Link) void {
+    for (links) |l| if (l.target == .uri) gpa.free(l.target.uri);
+    gpa.free(links);
+}
+
 /// Night mode maps white paper to this color and black ink to night_ink.
 pub var night_paper = [3]u8{ 0x24, 0x24, 0x29 };
 pub var night_ink = [3]u8{ 0xdc, 0xdc, 0xe2 };
@@ -212,6 +231,53 @@ pub const Document = struct {
         if (dest.changeTop()) {
             item.y = std.math.clamp(self.sizes[page].h - dest.top, 0, self.sizes[page].h);
         }
+    }
+
+    /// The links of page i; free with freeLinks. DjVu pages have none.
+    pub fn pageLinks(self: Document, gpa: std.mem.Allocator, i: usize) ![]Link {
+        const page = switch (self.backend) {
+            .pdf => |p| p.pages[i],
+            .djvu => return &.{},
+        };
+        const list = c.poppler_page_get_link_mapping(page);
+        defer c.poppler_page_free_link_mapping(list);
+        const h = self.sizes[i].h;
+        var out: std.ArrayList(Link) = .empty;
+        errdefer {
+            for (out.items) |l| if (l.target == .uri) gpa.free(l.target.uri);
+            out.deinit(gpa);
+        }
+        var it = list;
+        while (it != null) : (it = it.*.next) {
+            const m: *c.PopplerLinkMapping = @ptrCast(@alignCast(it.*.data));
+            const action = m.action orelse continue;
+            const target: Link.Target = switch (action.*.@"type") {
+                c.POPPLER_ACTION_GOTO_DEST => blk: {
+                    var item: OutlineItem = .{ .title = undefined, .depth = 0, .page = null, .y = null };
+                    self.resolveDest(action.*.goto_dest.dest, &item);
+                    break :blk .{ .goto = .{ .page = item.page orelse continue, .y = item.y } };
+                },
+                c.POPPLER_ACTION_URI => blk: {
+                    const raw = action.*.uri.uri;
+                    if (raw == null) continue;
+                    const uri = std.mem.span(@as([*:0]const u8, @ptrCast(raw)));
+                    if (uri.len == 0) continue;
+                    break :blk .{ .uri = try gpa.dupeSentinel(u8, uri, 0) };
+                },
+                else => continue,
+            };
+            const r = m.area;
+            out.append(gpa, .{ .rect = .{
+                .x1 = @min(r.x1, r.x2),
+                .x2 = @max(r.x1, r.x2),
+                .y1 = h - @max(r.y1, r.y2),
+                .y2 = h - @min(r.y1, r.y2),
+            }, .target = target }) catch |e| {
+                if (target == .uri) gpa.free(target.uri);
+                return e;
+            };
+        }
+        return out.toOwnedSlice(gpa);
     }
 
     pub fn freeOutline(gpa: std.mem.Allocator, items: []OutlineItem) void {

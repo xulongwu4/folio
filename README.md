@@ -16,6 +16,9 @@ Poppler and DjVuLibre.
 - Vim-style keys, count prefixes ("12G", "5j") and a ":" command bar with completion.
 - Incremental search with smart case. Matches are highlighted and you move between them with n and N.
 - Outline (table of contents) sidebar that you can use from the keyboard.
+- Links (PDF): click a link, or press f and type its label, to follow it. Rest the
+  pointer on a link to a page, or press p and type its label, to preview
+  where it leads.
 - Page thumbnails in the sidebar and in a full-window overview grid, and a
   thumbnailer so file managers can show PDF previews.
 - Tabs, and vim-style split panes inside each tab. See [Tabs and panes](#tabs-and-panes).
@@ -55,6 +58,8 @@ Run the unit tests:
 | + / -, Ctrl-= / Ctrl--, Ctrl-0 | Zoom in / out / reset |
 | s / a | Fit width / fit page |
 | / then n / N | Search, then next / previous match |
+| f, then a label | Follow a link |
+| p, then a label | Preview where a link leads |
 | : | Command bar |
 | t, Tab, F9 | Toggle the outline |
 | P | Toggle the page thumbnails in the sidebar |
@@ -65,7 +70,7 @@ Run the unit tests:
 | o, Ctrl-o | Open a file |
 | R | Reload |
 | ?, F1 | Keyboard shortcuts |
-| Esc | Cancel or clear the search |
+| Esc | Close the link preview, cancel, or clear the search |
 | q | Close the pane (the tab closes with its last pane) |
 | Ctrl-q | Close the window |
 

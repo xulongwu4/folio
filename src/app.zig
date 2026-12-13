@@ -1495,7 +1495,11 @@ const Pane = struct {
         const color = annotations.palette[v.color_idx].name;
         if (self.ft_target != .none) return gtk.printZ(&self.mode_buf, "TEXT  \u{00b7}  {s}  {s}  {d}pt  {s}  \u{00b7}  Ctrl+1\u{2013}6 color  Ctrl+0 black  Ctrl+= Ctrl+- size  Ctrl+B frame  Ctrl+F font  \u{00b7}  Esc done", .{ self.ft_font.get(), colorName(self.ft_color), self.ft_size, self.ft_box.label() });
         return switch (v.mode) {
-            .hint => "Type the label of a word  \u{00b7}  Esc cancels",
+            .hint => switch (v.hint_purpose) {
+                .follow => "Type the label of a link to follow it  \u{00b7}  Esc cancels",
+                .preview => "Type the label of a link to preview it  \u{00b7}  Esc cancels",
+                else => "Type the label of a word  \u{00b7}  Esc cancels",
+            },
             .visual => gtk.printZ(&self.mode_buf, "VISUAL  \u{00b7}  {s}  \u{00b7}  a highlight  u underline  x strike  n note  y copy  \u{00b7}  1\u{2013}6 color", .{color}),
             .draw => if (v.tool == .eraser)
                 gtk.printZ(&self.mode_buf, "DRAW  \u{00b7}  Eraser  \u{00b7}  drag over drawings to erase  u undo  \u{00b7}  Esc done", .{})
@@ -3086,6 +3090,8 @@ const Reader = struct {
             .reload => self.reload(),
             .help => self.showHelp(),
             .quit => c.gtk_window_close(self.window),
+            .follow_link => if (!v.startHints(.follow)) self.toast("No links on screen", .{}),
+            .preview_link => if (!v.startHints(.preview)) self.toast("No links to pages on screen", .{}),
             .visual => if (!v.startHints(.visual)) self.toast("No text on screen", .{}),
             .add_note => if (!v.startHints(.note)) self.toast("No text on screen", .{}),
             .add_text => if (!v.startHints(.freetext)) p.ftAtView(),
@@ -3106,7 +3112,7 @@ const Reader = struct {
             .tab_goto => |n| self.gotoTab(n),
             .escape => {
                 c.gtk_revealer_set_reveal_child(p.pill, 0);
-                if (v.hasSearch()) v.clearSearch() else if (c.gtk_window_is_fullscreen(self.window) != 0) c.gtk_window_unfullscreen(self.window);
+                if (v.hidePreview()) {} else if (v.hasSearch()) v.clearSearch() else if (c.gtk_window_is_fullscreen(self.window) != 0) c.gtk_window_unfullscreen(self.window);
             },
         }
     }
@@ -3609,6 +3615,8 @@ const help_sections = [_]HelpSection{
         .{ .title = "First page", .keys = nk(&.{.first_page}) },
         .{ .title = "Last page", .keys = nk(&.{.last_page}) },
         .{ .title = "Go to page N (type the number first, e.g. 12G)", .keys = nk(&.{.last_page}) },
+        .{ .title = "Follow a link by its label (or click it)", .keys = nk(&.{.follow_link}) },
+        .{ .title = "Preview where a link leads by its label (or rest the pointer on it)", .keys = nk(&.{.preview_link}) },
     } },
     .{ .title = "Zoom", .items = &.{
         .{ .title = "Zoom in", .keys = nk(&.{.zoom_in}) },

@@ -35,6 +35,9 @@ fn zoomStep() f64 {
 /// Logical pixels per point at 100% zoom (96 dpi).
 const unit_scale: f64 = 96.0 / 72.0;
 
+/// How long the pointer rests on an internal link before its preview shows.
+const preview_delay_ms = 350;
+
 const Cached = struct {
     texture: ?*c.GdkTexture = null,
     px: f64 = 0,
@@ -50,7 +53,7 @@ const Cached = struct {
 pub const Layer = enum { multiply, normal };
 
 pub const Mode = enum { normal, hint, visual, draw };
-pub const HintPurpose = enum { visual, note, freetext };
+pub const HintPurpose = enum { visual, note, freetext, follow, preview };
 pub const HintResult = enum { pending, chosen, rejected };
 
 /// A point on a page, in page points with a top-left origin.
@@ -93,7 +96,10 @@ pub const Tool = enum {
     }
 };
 
+/// A hint label's target: a character of the text layer, or for link
+/// hints an index into the page's links.
 const Hint = struct { page: u32, char: u32 };
+pub const LinkRef = struct { page: u32, index: u32 };
 const DragMode = enum { none, pan, select, annot, move, resize, ink, shape, erase, reshape };
 
 /// What the event being handled says about the pointer.
@@ -185,6 +191,23 @@ pub const Viewer = struct {
     hint_width: usize = 1,
     hint_typed: [8]u8 = undefined,
     hint_len: usize = 0,
+    /// Links of each page, loaded on first use.
+    links: []?[]document.Link = &.{},
+    /// The link under the pointer, and the timer that previews it.
+    hover_link: ?LinkRef = null,
+    hover_timer: c_uint = 0,
+    /// Popup that shows where an internal link leads.
+    preview: ?*c.GtkPopover = null,
+    preview_area: ?*c.GtkWidget = null,
+    preview_label: ?*c.GtkLabel = null,
+    preview_delegate: canvas.Delegate = .{},
+    preview_link: ?LinkRef = null,
+    preview_tex: ?*c.GdkTexture = null,
+    /// Logical pixels per point, and the page y at the top of the popup.
+    preview_k: f64 = 1,
+    preview_top: f64 = 0,
+    /// Opened from the keyboard: moving the pointer does not close it.
+    preview_key: bool = false,
     sel: ?Selection = null,
     selected: ?u64 = null,
     color_idx: usize = 0,
@@ -241,6 +264,7 @@ pub const Viewer = struct {
 
         const motion = c.gtk_event_controller_motion_new();
         gtk.connect(motion, "motion", &onMotion, self);
+        gtk.connect(motion, "leave", &onLeave, self);
         c.gtk_widget_add_controller(area, motion);
         c.gtk_widget_set_has_tooltip(area, 1);
         gtk.connect(area, "query-tooltip", &onQueryTooltip, self);
@@ -271,6 +295,7 @@ pub const Viewer = struct {
         self.matches.deinit(self.gpa);
         self.hints.deinit(self.gpa);
         self.stroke.deinit(self.gpa);
+        if (self.preview) |p| c.gtk_widget_unparent(@ptrCast(@alignCast(p)));
         self.gpa.destroy(self);
     }
 
@@ -290,6 +315,11 @@ pub const Viewer = struct {
         for (self.texts) |*t| if (t.*) |*pt| pt.deinit(self.gpa);
         self.gpa.free(self.texts);
         self.texts = &.{};
+        _ = self.hidePreview();
+        self.dropHover();
+        for (self.links) |l| if (l) |ls| document.freeLinks(self.gpa, ls);
+        self.gpa.free(self.links);
+        self.links = &.{};
         self.hints.clearRetainingCapacity();
         self.mode = .normal;
         self.sel = null;
@@ -314,6 +344,8 @@ pub const Viewer = struct {
             @memset(self.cache, .{});
             self.texts = self.gpa.alloc(?text.PageText, d.sizes.len) catch &.{};
             @memset(self.texts, null);
+            self.links = self.gpa.alloc(?[]document.Link, d.sizes.len) catch &.{};
+            @memset(self.links, null);
             const s = st orelse ViewState{};
             if (self.view_w > 0) self.applyState(s) else self.pending = s;
         }
@@ -417,6 +449,8 @@ pub const Viewer = struct {
         self.ensureTick();
         c.gtk_widget_queue_draw(self.area);
         self.scheduleRender();
+        _ = self.hidePreview();
+        self.dropHover();
         if (self.listener.moved) |f| f(self.listener.ctx);
         const p = self.currentPage();
         if (p != self.last_page or self.scale != self.last_scale) {
@@ -520,6 +554,7 @@ pub const Viewer = struct {
     pub fn setRecolor(self: *Viewer, on: bool) void {
         self.recolor = on;
         c.gtk_widget_queue_draw(self.area);
+        if (self.preview_area) |p| c.gtk_widget_queue_draw(p);
     }
 
     pub fn setStyle(self: *Viewer, dark: bool, accent: [3]f64) void {
@@ -574,6 +609,183 @@ pub const Viewer = struct {
         if (i >= self.texts.len) return null;
         if (self.texts[i] == null) self.texts[i] = self.doc.?.pageText(self.gpa, i) catch return null;
         return &self.texts[i].?;
+    }
+
+    // ----- links -----
+
+    fn pageLinks(self: *Viewer, i: usize) []const document.Link {
+        if (i >= self.links.len) return &.{};
+        if (self.links[i] == null) self.links[i] = self.doc.?.pageLinks(self.gpa, i) catch return &.{};
+        return self.links[i].?;
+    }
+
+    fn linkOf(self: *const Viewer, ref: LinkRef) ?document.Link {
+        if (ref.page >= self.links.len) return null;
+        const ls = self.links[ref.page] orelse return null;
+        return if (ref.index < ls.len) ls[ref.index] else null;
+    }
+
+    /// The link under widget point (wx, wy).
+    fn linkAt(self: *Viewer, wx: f64, wy: f64) ?LinkRef {
+        const pp = self.pageAtPoint(wx, wy) orelse return null;
+        const ls = self.pageLinks(pp.page);
+        var i = ls.len;
+        while (i > 0) {
+            i -= 1;
+            if (ls[i].rect.contains(pp.x, pp.y, 0)) return .{ .page = pp.page, .index = @intCast(i) };
+        }
+        return null;
+    }
+
+    /// Go where a link leads: a place in the document, or an address
+    /// opened by the desktop.
+    fn followLink(self: *Viewer, ref: LinkRef) void {
+        const l = self.linkOf(ref) orelse return;
+        _ = self.hidePreview();
+        switch (l.target) {
+            .goto => |t| if (t.y) |y| self.gotoPoint(t.page, y) else self.gotoPage(t.page),
+            .uri => |u| {
+                const launcher = c.gtk_uri_launcher_new(u.ptr);
+                defer c.g_object_unref(launcher);
+                c.gtk_uri_launcher_launch(launcher, @ptrCast(@alignCast(c.gtk_widget_get_root(self.area))), null, null, null);
+            },
+        }
+    }
+
+    /// Track the link under the pointer. Internal links show a preview
+    /// once the pointer rests on them.
+    fn hoverAt(self: *Viewer, x: f64, y: f64) void {
+        const ref = if (self.mode == .normal and self.drag_mode == .none) self.linkAt(x, y) else null;
+        if (std.meta.eql(ref, self.hover_link)) return;
+        self.dropHover();
+        if (!self.preview_key) _ = self.hidePreview();
+        const r = ref orelse return;
+        self.hover_link = r;
+        const l = self.linkOf(r) orelse return;
+        if (l.target == .goto) self.hover_timer = c.g_timeout_add(preview_delay_ms, &onHoverTimeout, self);
+    }
+
+    fn dropHover(self: *Viewer) void {
+        if (self.hover_timer != 0) _ = c.g_source_remove(self.hover_timer);
+        self.hover_timer = 0;
+        self.hover_link = null;
+    }
+
+    fn onHoverTimeout(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        self.hover_timer = 0;
+        if (self.hover_link) |r| self.showPreview(r, false);
+        return 0;
+    }
+
+    fn onLeave(_: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        self.dropHover();
+        if (!self.preview_key) _ = self.hidePreview();
+    }
+
+    /// Show the region an internal link leads to in a popup under the link.
+    fn showPreview(self: *Viewer, ref: LinkRef, from_key: bool) void {
+        const l = self.linkOf(ref) orelse return;
+        const t = switch (l.target) {
+            .goto => |t| t,
+            .uri => return,
+        };
+        const d = self.doc orelse return;
+        const size = d.sizes[t.page];
+        const w = std.math.clamp(self.view_w * 0.5, 240, 560);
+        const k = w / size.w;
+        const h = @min(w * 0.4, size.h * k);
+        const top = if (t.y) |y| std.math.clamp(y - 8, 0, @max(0, size.h - h / k)) else 0;
+        const sf = d.pageSurface(t.page, k * self.dev) orelse return;
+        const tex = render.textureOf(sf) orelse return;
+        if (self.preview_tex) |old| c.g_object_unref(old);
+        self.preview_tex = tex;
+        self.preview_k = k;
+        self.preview_top = top;
+        self.preview_link = ref;
+        self.preview_key = from_key;
+        const pop = self.preview orelse self.makePreview();
+        const area = self.preview_area.?;
+        c.gtk_widget_set_size_request(area, @intFromFloat(@round(w)), @intFromFloat(@round(h)));
+        c.gtk_widget_queue_draw(area);
+        var buf: [32]u8 = undefined;
+        c.gtk_label_set_text(self.preview_label.?, gtk.printZ(&buf, "Page {d}", .{t.page + 1}).ptr);
+        const p0 = self.toWidget(ref.page, l.rect.x1, l.rect.y1);
+        const p1 = self.toWidget(ref.page, l.rect.x2, l.rect.y2);
+        const lim: f64 = 100_000;
+        const rect = c.GdkRectangle{
+            .x = @intFromFloat(std.math.clamp(@floor(p0[0]), -lim, lim)),
+            .y = @intFromFloat(std.math.clamp(@floor(p0[1]), -lim, lim)),
+            .width = @intFromFloat(std.math.clamp(@ceil(p1[0] - p0[0]), 1, lim)),
+            .height = @intFromFloat(std.math.clamp(@ceil(p1[1] - p0[1]), 1, lim)),
+        };
+        c.gtk_popover_set_pointing_to(pop, &rect);
+        c.gtk_popover_popup(pop);
+    }
+
+    fn makePreview(self: *Viewer) *c.GtkPopover {
+        self.preview_delegate = .{ .ctx = self, .snapshot = &onPreviewSnapshot };
+        const area = canvas.new(&self.preview_delegate);
+        c.gtk_widget_set_cursor_from_name(area, "pointer");
+        const click = c.gtk_gesture_click_new();
+        gtk.connect(click, "released", &onPreviewClick, self);
+        c.gtk_widget_add_controller(area, @ptrCast(@alignCast(click)));
+        const label = c.gtk_label_new("");
+        gtk.addClass(label, "caption");
+        gtk.addClass(label, "dim-label");
+        c.gtk_label_set_xalign(@ptrCast(@alignCast(label)), 0);
+        const box = c.gtk_box_new(c.GTK_ORIENTATION_VERTICAL, 0);
+        c.gtk_box_append(@ptrCast(@alignCast(box)), area);
+        c.gtk_box_append(@ptrCast(@alignCast(box)), label);
+        const pop: *c.GtkPopover = @ptrCast(@alignCast(c.gtk_popover_new()));
+        c.gtk_popover_set_child(pop, box);
+        c.gtk_popover_set_autohide(pop, 0);
+        c.gtk_popover_set_position(pop, c.GTK_POS_BOTTOM);
+        gtk.addClass(pop, "link-preview");
+        c.gtk_widget_set_parent(@ptrCast(@alignCast(pop)), self.area);
+        self.preview = pop;
+        self.preview_area = area;
+        self.preview_label = @ptrCast(@alignCast(label));
+        return pop;
+    }
+
+    fn onPreviewSnapshot(ctx: ?*anyopaque, sn: *c.GtkSnapshot) void {
+        const self: *Viewer = @ptrCast(@alignCast(ctx));
+        const tex = self.preview_tex orelse return;
+        const area = self.preview_area.?;
+        const w: f64 = @floatFromInt(c.gtk_widget_get_width(area));
+        const h: f64 = @floatFromInt(c.gtk_widget_get_height(area));
+        canvas.pushClip(sn, 0, 0, w, h);
+        if (self.recolor) canvas.pushNight(sn, document.night_paper, document.night_ink);
+        canvas.texture(sn, tex, 0, -self.preview_top * self.preview_k, 1 / self.dev, self.dev);
+        if (self.recolor) canvas.popNight(sn);
+        c.gtk_snapshot_pop(sn);
+    }
+
+    fn onPreviewClick(_: ?*c.GtkGestureClick, _: c_int, _: f64, _: f64, data: ?*anyopaque) callconv(.c) void {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        if (self.preview_link) |r| self.followLink(r);
+    }
+
+    /// Close the link preview; returns whether it was open.
+    pub fn hidePreview(self: *Viewer) bool {
+        const open = self.preview_link != null;
+        self.preview_link = null;
+        self.preview_key = false;
+        if (self.preview) |p| c.gtk_popover_popdown(p);
+        if (self.preview_tex) |t| c.g_object_unref(t);
+        self.preview_tex = null;
+        return open;
+    }
+
+    /// Tooltip with the address of the external link under the pointer.
+    fn linkTooltip(self: *Viewer, x: f64, y: f64, tip: ?*c.GtkTooltip) c.gboolean {
+        const ref = self.linkAt(x, y) orelse return 0;
+        const l = self.linkOf(ref) orelse return 0;
+        if (l.target != .uri) return 0;
+        c.gtk_tooltip_set_text(tip, l.target.uri.ptr);
+        return 1;
     }
 
     /// Page coordinates of a widget point, relative to a given page.
@@ -640,7 +852,7 @@ pub const Viewer = struct {
             const sel = self.store.?.get(id) orelse return 0;
             if (sel.kind == .freetext or sel.contents.len == 0) return 0;
             break :blk sel;
-        } else self.noteAt(@floatFromInt(x), @floatFromInt(y)) orelse return 0;
+        } else self.noteAt(@floatFromInt(x), @floatFromInt(y)) orelse return self.linkTooltip(@floatFromInt(x), @floatFromInt(y), tip);
         const z = self.gpa.dupeSentinel(u8, a.contents, 0) catch return 0;
         defer self.gpa.free(z);
         c.gtk_tooltip_set_text(tip, z.ptr);
@@ -843,7 +1055,13 @@ pub const Viewer = struct {
         self.modeChanged();
     }
 
+    /// A click that did not drag: follow the link under it, or clear.
+    fn clickAt(self: *Viewer, wx: f64, wy: f64) void {
+        if (self.mode == .normal) if (self.linkAt(wx, wy)) |r| return self.followLink(r);
+        self.clickEmpty();
+    }
     fn clickEmpty(self: *Viewer) void {
+        _ = self.hidePreview();
         if (self.mode == .visual or self.mode == .hint) self.cancelMode();
         if (self.selected != null) self.selectAnnot(null);
     }
@@ -864,6 +1082,7 @@ pub const Viewer = struct {
             const movable = if (self.store.?.get(id)) |a| a.kind.movable() else false;
             return self.setCursor(if (movable) "move" else "pointer");
         }
+        if (self.mode == .normal and self.linkAt(x, y) != null) return self.setCursor("pointer");
         if (self.pageText(pp.page)) |t| if (t.hit(pp.x, pp.y, 1.5) != null) return self.setCursor("text");
         self.setCursor(null);
     }
@@ -903,7 +1122,6 @@ pub const Viewer = struct {
         defer starts.deinit(self.gpa);
         var i = r[0];
         while (i <= r[1]) : (i += 1) {
-            const t = self.pageText(i) orelse continue;
             const left = self.pageLeft(i);
             const top = lay.top(i, s);
             const region = text.Rect{
@@ -912,6 +1130,15 @@ pub const Viewer = struct {
                 .x2 = (self.x + self.view_w - left) / s,
                 .y2 = (self.y + self.view_h - top) / s,
             };
+            if (purpose == .follow or purpose == .preview) {
+                for (self.pageLinks(i), 0..) |l, k| {
+                    if (purpose == .preview and l.target != .goto) continue;
+                    if (!l.rect.intersects(region)) continue;
+                    self.hints.append(self.gpa, .{ .page = @intCast(i), .char = @intCast(k) }) catch break;
+                }
+                continue;
+            }
+            const t = self.pageText(i) orelse continue;
             starts.clearRetainingCapacity();
             t.wordStarts(self.gpa, region, 40 / s, 17 / s, &starts) catch continue;
             for (starts.items) |ch| self.hints.append(self.gpa, .{ .page = @intCast(i), .char = ch }) catch break;
@@ -954,6 +1181,14 @@ pub const Viewer = struct {
     fn pickHint(self: *Viewer, h: Hint) HintResult {
         self.hints.clearRetainingCapacity();
         self.hint_len = 0;
+        if (self.hint_purpose == .follow or self.hint_purpose == .preview) {
+            self.mode = .normal;
+            c.gtk_widget_queue_draw(self.area);
+            self.modeChanged();
+            const ref: LinkRef = .{ .page = h.page, .index = h.char };
+            if (self.hint_purpose == .follow) self.followLink(ref) else self.showPreview(ref, true);
+            return .chosen;
+        }
         const t = self.pageText(h.page) orelse return .rejected;
         switch (self.hint_purpose) {
             .visual => {
@@ -975,6 +1210,7 @@ pub const Viewer = struct {
                     .y = @max(0, r.centerY() - annotations.note_size / 2),
                 });
             },
+            .follow, .preview => unreachable,
         }
         c.gtk_widget_queue_draw(self.area);
         self.modeChanged();
@@ -1188,9 +1424,16 @@ pub const Viewer = struct {
         c.cairo_stroke(cr);
     }
 
+    /// Where hint h points: a link's area for link hints, else a character.
+    fn hintRect(self: *const Viewer, h: Hint) ?text.Rect {
+        if (self.hint_purpose == .follow or self.hint_purpose == .preview)
+            return if (self.linkOf(.{ .page = h.page, .index = h.char })) |l| l.rect else null;
+        if (h.page >= self.texts.len) return null;
+        const t = self.texts[h.page] orelse return null;
+        return t.chars[h.char].rect;
+    }
     fn drawHints(self: *Viewer, cr: *c.cairo_t, page: usize, left: f64, top: f64) void {
-        if (self.mode != .hint or page >= self.texts.len) return;
-        const t = self.texts[page] orelse return;
+        if (self.mode != .hint) return;
         const s = self.scale;
         const typed = self.hint_typed[0..self.hint_len];
         c.cairo_save(cr);
@@ -1202,7 +1445,7 @@ pub const Viewer = struct {
             const label = text.hintLabel(k, self.hint_width, &buf);
             if (!std.mem.startsWith(u8, label, typed)) continue;
             buf[label.len] = 0;
-            const r = t.chars[h.char].rect;
+            const r = self.hintRect(h) orelse continue;
             var ext: c.cairo_text_extents_t = undefined;
             c.cairo_text_extents(cr, &buf, &ext);
             const bx = left + r.x1 * s - 3;
@@ -1693,6 +1936,7 @@ pub const Viewer = struct {
         self.pointer_x = x;
         self.pointer_y = y;
         self.updateCursor(x, y);
+        self.hoverAt(x, y);
         if (self.mode == .draw and self.tool == .eraser) c.gtk_widget_queue_draw(self.area);
     }
 
@@ -1837,10 +2081,10 @@ pub const Viewer = struct {
         }
         switch (mode) {
             .none => {},
-            .pan => if (!moved) self.clickEmpty(),
+            .pan => if (!moved) self.clickAt(wx, wy),
             .select => if (moved and self.sel != null) {
                 if (self.listener.selection_done) |f| f(self.listener.ctx, wx, wy);
-            } else self.clickEmpty(),
+            } else self.clickAt(wx, wy),
             .annot => {
                 if (self.mode == .visual) self.cancelMode();
                 self.selectAnnot(self.drag_id);
