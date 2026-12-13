@@ -7,6 +7,7 @@ const gtk = @import("gtk.zig");
 const layout = @import("layout.zig");
 const document = @import("document.zig");
 const text = @import("text.zig");
+const figure = @import("figure.zig");
 const annotations = @import("annotations.zig");
 const freetext = @import("freetext.zig");
 const config = @import("config.zig");
@@ -759,19 +760,29 @@ pub const Viewer = struct {
         };
         const d = self.doc orelse return;
         const size = d.sizes[t.page];
-        const k = self.scale;
-        const pw = size.w * k;
-        const w = @max(1, @min(pw, self.view_w - 2 * layout.margin));
-        const h = @max(1, @min(self.view_h * 0.4, size.h * k));
-        const top = if (t.y) |y| std.math.clamp(y - 8, 0, @max(0, size.h - h / k)) else 0;
+        const max_w = self.view_w - 2 * layout.margin;
+        var k = self.scale;
+        var pw = size.w * k;
+        var w = @max(1, @min(pw, max_w));
+        var h = @max(1, @min(self.view_h * 0.4, size.h * k));
+        var top = if (t.y) |y| std.math.clamp(y - 8, 0, @max(0, size.h - h / k)) else 0;
+        // Show the part of the page across from the middle of the view.
+        var off = std.math.clamp(self.x + (self.view_w - w) / 2 - self.pageLeft(t.page), 0, pw - w);
+        if (self.linkFigure(d, t)) |r| {
+            // All of a figure, smaller than the document if it must be.
+            k = @max(min_scale, @min(k, @min(max_w / (r.x2 - r.x1), self.view_h * 0.6 / (r.y2 - r.y1))));
+            pw = size.w * k;
+            w = @max(1, @min((r.x2 - r.x1) * k, max_w));
+            h = @max(1, (r.y2 - r.y1) * k);
+            top = r.y1;
+            off = std.math.clamp(r.centerX() * k - w / 2, 0, pw - w);
+        }
         self.cancelPreviewHide();
         self.freePreviewTexs();
         self.preview_h = h;
         self.preview_page = @intCast(t.page);
         self.preview_y = top * k;
         self.preview_k = k;
-        // Show the part of the page across from the middle of the view.
-        const off = std.math.clamp(self.x + (self.view_w - w) / 2 - self.pageLeft(t.page), 0, pw - w);
         self.preview_x = off - pw / 2;
         self.preview_link = ref;
         self.preview_key = from_key;
@@ -791,6 +802,16 @@ pub const Viewer = struct {
         };
         c.gtk_popover_set_pointing_to(pop, &rect);
         c.gtk_popover_popup(pop);
+    }
+
+    /// The figure a link leads to, in points on the target page.
+    fn linkFigure(self: *Viewer, d: *const Document, t: @FieldType(document.Link.Target, "goto")) ?text.Rect {
+        const y = t.y orelse return null;
+        const pt = self.pageText(t.page) orelse return null;
+        const images = d.pageImages(self.gpa, t.page) catch return null;
+        defer self.gpa.free(images);
+        const size = d.sizes[t.page];
+        return figure.find(self.gpa, pt.*, images, size.w, size.h, t.x, y) catch null;
     }
 
     fn makePreview(self: *Viewer) *c.GtkPopover {

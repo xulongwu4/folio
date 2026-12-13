@@ -35,8 +35,9 @@ pub const Link = struct {
     target: Target,
 
     pub const Target = union(enum) {
-        /// A place in this document; y is points below the top of the page.
-        goto: struct { page: u32, y: ?f64 },
+        /// A place in this document; x is points from the left of the
+        /// page and y points below its top.
+        goto: struct { page: u32, x: ?f64, y: ?f64 },
         /// An external address, owned by the link list.
         uri: [:0]u8,
     };
@@ -186,7 +187,10 @@ pub const Document = struct {
                     const goto = &action.*.goto_dest;
                     const t = if (goto.title != null) std.mem.span(@as([*:0]const u8, @ptrCast(goto.title))) else "";
                     var item: OutlineItem = .{ .title = try gpa.dupeSentinel(u8, t, 0), .depth = depth, .page = null, .y = null };
-                    self.resolveDest(goto.dest, &item);
+                    if (self.resolveDest(goto.dest)) |p| {
+                        item.page = p.page;
+                        item.y = p.y;
+                    }
                     try items.append(gpa, item);
                 }
             }
@@ -213,24 +217,32 @@ pub const Document = struct {
         fn changeTop(d: *const Dest) bool {
             return d.flags & 0b10 != 0;
         }
+
+        fn changeLeft(d: *const Dest) bool {
+            return d.flags & 0b01 != 0;
+        }
     };
 
-    fn resolveDest(self: Document, dest_in: ?*c.PopplerDest, item: *OutlineItem) void {
-        var raw = dest_in orelse return;
+    const Place = struct { page: u32, x: ?f64, y: ?f64 };
+
+    fn resolveDest(self: Document, dest_in: ?*c.PopplerDest) ?Place {
+        var raw = dest_in orelse return null;
         var owned: ?*c.PopplerDest = null;
         defer if (owned) |d| c.poppler_dest_free(d);
         var dest: *const Dest = @ptrCast(@alignCast(raw));
         if (dest.kind == c.POPPLER_DEST_NAMED) {
-            owned = c.poppler_document_find_dest(self.backend.pdf.doc, dest.named_dest) orelse return;
+            owned = c.poppler_document_find_dest(self.backend.pdf.doc, dest.named_dest) orelse return null;
             raw = owned.?;
             dest = @ptrCast(@alignCast(raw));
         }
-        if (dest.page_num < 1 or dest.page_num > self.sizes.len) return;
+        if (dest.page_num < 1 or dest.page_num > self.sizes.len) return null;
         const page: u32 = @intCast(dest.page_num - 1);
-        item.page = page;
-        if (dest.changeTop()) {
-            item.y = std.math.clamp(self.sizes[page].h - dest.top, 0, self.sizes[page].h);
-        }
+        const size = self.sizes[page];
+        return .{
+            .page = page,
+            .x = if (dest.changeLeft()) std.math.clamp(dest.left, 0, size.w) else null,
+            .y = if (dest.changeTop()) std.math.clamp(size.h - dest.top, 0, size.h) else null,
+        };
     }
 
     /// The links of page i; free with freeLinks. DjVu pages have none.
@@ -253,9 +265,8 @@ pub const Document = struct {
             const action = m.action orelse continue;
             const target: Link.Target = switch (action.*.@"type") {
                 c.POPPLER_ACTION_GOTO_DEST => blk: {
-                    var item: OutlineItem = .{ .title = undefined, .depth = 0, .page = null, .y = null };
-                    self.resolveDest(action.*.goto_dest.dest, &item);
-                    break :blk .{ .goto = .{ .page = item.page orelse continue, .y = item.y } };
+                    const p = self.resolveDest(action.*.goto_dest.dest) orelse continue;
+                    break :blk .{ .goto = .{ .page = p.page, .x = p.x, .y = p.y } };
                 },
                 c.POPPLER_ACTION_URI => blk: {
                     const raw = action.*.uri.uri;
@@ -276,6 +287,26 @@ pub const Document = struct {
                 if (target == .uri) gpa.free(target.uri);
                 return e;
             };
+        }
+        return out.toOwnedSlice(gpa);
+    }
+
+    /// The areas of the raster images on page i, in page points with a
+    /// top-left origin; free with gpa.free. DjVu pages have none.
+    pub fn pageImages(self: Document, gpa: std.mem.Allocator, i: usize) ![]text.Rect {
+        const page = switch (self.backend) {
+            .pdf => |p| p.pages[i],
+            .djvu => return &.{},
+        };
+        const list = c.poppler_page_get_image_mapping(page);
+        defer c.poppler_page_free_image_mapping(list);
+        var out: std.ArrayList(text.Rect) = .empty;
+        errdefer out.deinit(gpa);
+        var it = list;
+        while (it != null) : (it = it.*.next) {
+            const m: *c.PopplerImageMapping = @ptrCast(@alignCast(it.*.data));
+            const q = m.area;
+            try out.append(gpa, .{ .x1 = @min(q.x1, q.x2), .y1 = @min(q.y1, q.y2), .x2 = @max(q.x1, q.x2), .y2 = @max(q.y1, q.y2) });
         }
         return out.toOwnedSlice(gpa);
     }
