@@ -3057,14 +3057,15 @@ const Reader = struct {
         const p = self.active orelse return;
         const v = p.viewer;
         switch (a) {
-            .scroll_down => |n| v.scrollLines(0, f(n)),
-            .scroll_up => |n| v.scrollLines(0, -f(n)),
+            // An open link preview takes the vertical scroll keys.
+            .scroll_down => |n| if (!v.scrollPreview(f(n) * config.current.scroll_step)) v.scrollLines(0, f(n)),
+            .scroll_up => |n| if (!v.scrollPreview(-f(n) * config.current.scroll_step)) v.scrollLines(0, -f(n)),
             .scroll_left => |n| v.scrollLines(-f(n), 0),
             .scroll_right => |n| v.scrollLines(f(n), 0),
-            .half_down => |n| v.scrollScreens(0.5 * f(n)),
-            .half_up => |n| v.scrollScreens(-0.5 * f(n)),
-            .screen_down => |n| v.scrollScreens(f(n)),
-            .screen_up => |n| v.scrollScreens(-f(n)),
+            .half_down => |n| if (!v.scrollPreviewScreens(0.5 * f(n))) v.scrollScreens(0.5 * f(n)),
+            .half_up => |n| if (!v.scrollPreviewScreens(-0.5 * f(n))) v.scrollScreens(-0.5 * f(n)),
+            .screen_down => |n| if (!v.scrollPreviewScreens(f(n))) v.scrollScreens(f(n)),
+            .screen_up => |n| if (!v.scrollPreviewScreens(-f(n))) v.scrollScreens(-f(n)),
             .next_page => |n| v.nextPage(n),
             .prev_page => |n| v.prevPage(n),
             .first_page => v.gotoPage(0),

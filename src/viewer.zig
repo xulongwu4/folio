@@ -37,6 +37,11 @@ const unit_scale: f64 = 96.0 / 72.0;
 
 /// How long the pointer rests on an internal link before its preview shows.
 const preview_delay_ms = 350;
+/// How long a hover preview stays after the pointer leaves the link,
+/// so the pointer can move onto it.
+const preview_hide_ms = 250;
+/// Space between pages in the preview.
+const preview_gap: f64 = 8;
 
 const Cached = struct {
     texture: ?*c.GdkTexture = null,
@@ -99,6 +104,7 @@ pub const Tool = enum {
 /// A hint label's target: a character of the text layer, or for link
 /// hints an index into the page's links.
 const Hint = struct { page: u32, char: u32 };
+const PreviewTex = struct { page: u32, tex: *c.GdkTexture };
 pub const LinkRef = struct { page: u32, index: u32 };
 const DragMode = enum { none, pan, select, annot, move, resize, ink, shape, erase, reshape };
 
@@ -202,10 +208,17 @@ pub const Viewer = struct {
     preview_label: ?*c.GtkLabel = null,
     preview_delegate: canvas.Delegate = .{},
     preview_link: ?LinkRef = null,
-    preview_tex: ?*c.GdkTexture = null,
-    /// Logical pixels per point, and the page y at the top of the popup.
-    preview_k: f64 = 1,
-    preview_top: f64 = 0,
+    /// Pages rendered for the preview, kept while it scrolls.
+    preview_texs: [4]?PreviewTex = .{ null, null, null, null },
+    /// Size of the popup in logical pixels; every page in it fits its width.
+    preview_w: f64 = 1,
+    preview_h: f64 = 1,
+    /// The page at the top of the popup, and how far down it the top is.
+    preview_page: u32 = 0,
+    preview_y: f64 = 0,
+    preview_hide_timer: c_uint = 0,
+    /// The pointer is over the preview.
+    preview_inside: bool = false,
     /// Opened from the keyboard: moving the pointer does not close it.
     preview_key: bool = false,
     sel: ?Selection = null,
@@ -655,12 +668,21 @@ pub const Viewer = struct {
     /// Track the link under the pointer. Internal links show a preview
     /// once the pointer rests on them.
     fn hoverAt(self: *Viewer, x: f64, y: f64) void {
+        // Motion over the preview reaches the page view too; ignore it.
+        if (self.preview_inside) return;
         const ref = if (self.mode == .normal and self.drag_mode == .none) self.linkAt(x, y) else null;
         if (std.meta.eql(ref, self.hover_link)) return;
         self.dropHover();
-        if (!self.preview_key) _ = self.hidePreview();
-        const r = ref orelse return;
+        const r = ref orelse {
+            if (!self.preview_key) self.schedulePreviewHide();
+            return;
+        };
         self.hover_link = r;
+        if (std.meta.eql(ref, self.preview_link)) {
+            self.cancelPreviewHide();
+            return;
+        }
+        if (!self.preview_key) _ = self.hidePreview();
         const l = self.linkOf(r) orelse return;
         if (l.target == .goto) self.hover_timer = c.g_timeout_add(preview_delay_ms, &onHoverTimeout, self);
     }
@@ -681,7 +703,40 @@ pub const Viewer = struct {
     fn onLeave(_: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
         const self: *Viewer = @ptrCast(@alignCast(data));
         self.dropHover();
-        if (!self.preview_key) _ = self.hidePreview();
+        if (!self.preview_key) self.schedulePreviewHide();
+    }
+
+    /// Close a hover preview shortly, unless the pointer comes back to the
+    /// link or moves onto the preview first.
+    fn schedulePreviewHide(self: *Viewer) void {
+        if (self.preview_link == null or self.preview_hide_timer != 0) return;
+        self.preview_hide_timer = c.g_timeout_add(preview_hide_ms, &onPreviewHideTimeout, self);
+    }
+
+    fn cancelPreviewHide(self: *Viewer) void {
+        if (self.preview_hide_timer != 0) _ = c.g_source_remove(self.preview_hide_timer);
+        self.preview_hide_timer = 0;
+    }
+
+    fn onPreviewHideTimeout(data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        self.preview_hide_timer = 0;
+        const back = self.preview_link != null and std.meta.eql(self.hover_link, self.preview_link);
+        if (!self.preview_inside and !self.preview_key and !back) _ = self.hidePreview();
+        return 0;
+    }
+
+    fn onPreviewEnter(_: ?*anyopaque, _: f64, _: f64, data: ?*anyopaque) callconv(.c) void {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        self.preview_inside = true;
+        self.dropHover();
+        self.cancelPreviewHide();
+    }
+
+    fn onPreviewLeave(_: ?*anyopaque, data: ?*anyopaque) callconv(.c) void {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        self.preview_inside = false;
+        if (!self.preview_key) self.schedulePreviewHide();
     }
 
     /// Show the region an internal link leads to in a popup under the link.
@@ -697,20 +752,19 @@ pub const Viewer = struct {
         const k = w / size.w;
         const h = @min(w * 0.4, size.h * k);
         const top = if (t.y) |y| std.math.clamp(y - 8, 0, @max(0, size.h - h / k)) else 0;
-        const sf = d.pageSurface(t.page, k * self.dev) orelse return;
-        const tex = render.textureOf(sf) orelse return;
-        if (self.preview_tex) |old| c.g_object_unref(old);
-        self.preview_tex = tex;
-        self.preview_k = k;
-        self.preview_top = top;
+        self.cancelPreviewHide();
+        self.freePreviewTexs();
+        self.preview_w = w;
+        self.preview_h = h;
+        self.preview_page = @intCast(t.page);
+        self.preview_y = top * k;
         self.preview_link = ref;
         self.preview_key = from_key;
         const pop = self.preview orelse self.makePreview();
         const area = self.preview_area.?;
         c.gtk_widget_set_size_request(area, @intFromFloat(@round(w)), @intFromFloat(@round(h)));
         c.gtk_widget_queue_draw(area);
-        var buf: [32]u8 = undefined;
-        c.gtk_label_set_text(self.preview_label.?, gtk.printZ(&buf, "Page {d}", .{t.page + 1}).ptr);
+        self.setPreviewCaption(d);
         const p0 = self.toWidget(ref.page, l.rect.x1, l.rect.y1);
         const p1 = self.toWidget(ref.page, l.rect.x2, l.rect.y2);
         const lim: f64 = 100_000;
@@ -731,6 +785,9 @@ pub const Viewer = struct {
         const click = c.gtk_gesture_click_new();
         gtk.connect(click, "released", &onPreviewClick, self);
         c.gtk_widget_add_controller(area, @ptrCast(@alignCast(click)));
+        const scroll = c.gtk_event_controller_scroll_new(c.GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);
+        gtk.connect(scroll, "scroll", &onPreviewScroll, self);
+        c.gtk_widget_add_controller(area, scroll);
         const label = c.gtk_label_new("");
         gtk.addClass(label, "caption");
         gtk.addClass(label, "dim-label");
@@ -743,6 +800,10 @@ pub const Viewer = struct {
         c.gtk_popover_set_autohide(pop, 0);
         c.gtk_popover_set_position(pop, c.GTK_POS_BOTTOM);
         gtk.addClass(pop, "link-preview");
+        const motion = c.gtk_event_controller_motion_new();
+        gtk.connect(motion, "enter", &onPreviewEnter, self);
+        gtk.connect(motion, "leave", &onPreviewLeave, self);
+        c.gtk_widget_add_controller(@ptrCast(@alignCast(pop)), motion);
         c.gtk_widget_set_parent(@ptrCast(@alignCast(pop)), self.area);
         self.preview = pop;
         self.preview_area = area;
@@ -750,22 +811,132 @@ pub const Viewer = struct {
         return pop;
     }
 
+    /// Height of a page in the preview, where every page fits its width.
+    fn previewPageH(self: *Viewer, d: *const Document, i: usize) f64 {
+        const s = d.sizes[i];
+        return s.h * self.preview_w / s.w;
+    }
+
+    /// Scroll the open preview by dy pixels, across pages; returns whether
+    /// a preview is open.
+    pub fn scrollPreview(self: *Viewer, dy: f64) bool {
+        if (self.preview_link == null) return false;
+        const d = self.doc orelse return false;
+        const n = d.sizes.len;
+        var p: usize = self.preview_page;
+        var y = self.preview_y + dy;
+        while (p + 1 < n and y >= self.previewPageH(d, p) + preview_gap) {
+            y -= self.previewPageH(d, p) + preview_gap;
+            p += 1;
+        }
+        // Stop with the end of the last page at the bottom of the popup.
+        var end = -y;
+        var j = p;
+        while (j < n) : (j += 1) {
+            end += self.previewPageH(d, j);
+            if (end >= self.preview_h) break;
+            if (j + 1 < n) end += preview_gap;
+        }
+        if (end < self.preview_h) y -= self.preview_h - end;
+        while (y < 0 and p > 0) {
+            p -= 1;
+            y += self.previewPageH(d, p) + preview_gap;
+        }
+        self.preview_page = @intCast(p);
+        self.preview_y = @max(y, 0);
+        self.setPreviewCaption(d);
+        c.gtk_widget_queue_draw(self.preview_area.?);
+        return true;
+    }
+
+    /// Scroll the open preview by a fraction of its height.
+    pub fn scrollPreviewScreens(self: *Viewer, f: f64) bool {
+        return self.scrollPreview(f * @max(self.preview_h - 24, self.preview_h * 0.5));
+    }
+
+    fn onPreviewScroll(ctrl: ?*c.GtkEventControllerScroll, _: f64, dy: f64, data: ?*anyopaque) callconv(.c) c.gboolean {
+        const self: *Viewer = @ptrCast(@alignCast(data));
+        const wheel = c.gtk_event_controller_scroll_get_unit(ctrl) == c.GDK_SCROLL_UNIT_WHEEL;
+        _ = self.scrollPreview(if (wheel) dy * lineStep() else dy);
+        return 1;
+    }
+
+    /// Caption with the page in the middle of the preview.
+    fn setPreviewCaption(self: *Viewer, d: *const Document) void {
+        var p: usize = self.preview_page;
+        var mid = self.preview_y + self.preview_h / 2;
+        while (p + 1 < d.sizes.len and mid >= self.previewPageH(d, p) + preview_gap) {
+            mid -= self.previewPageH(d, p) + preview_gap;
+            p += 1;
+        }
+        var buf: [32]u8 = undefined;
+        c.gtk_label_set_text(self.preview_label.?, gtk.printZ(&buf, "Page {d}", .{p + 1}).ptr);
+    }
+
+    /// The rendered page for the preview, rendering it when needed. Of the
+    /// kept pages, the one farthest from those on view makes room.
+    fn previewTex(self: *Viewer, d: *const Document, page: usize) ?*c.GdkTexture {
+        for (self.preview_texs) |e| if (e) |pt| if (pt.page == page) return pt.tex;
+        const top: usize = self.preview_page;
+        var slot: usize = 0;
+        var worst: usize = 0;
+        for (self.preview_texs, 0..) |e, i| {
+            const pt = e orelse {
+                slot = i;
+                break;
+            };
+            const far = if (pt.page < top) top - pt.page + self.preview_texs.len else pt.page - top;
+            if (far >= worst) {
+                worst = far;
+                slot = i;
+            }
+        }
+        const sf = d.pageSurface(page, self.preview_w / d.sizes[page].w * self.dev) orelse return null;
+        const tex = render.textureOf(sf) orelse return null;
+        if (self.preview_texs[slot]) |old| c.g_object_unref(old.tex);
+        self.preview_texs[slot] = .{ .page = @intCast(page), .tex = tex };
+        return tex;
+    }
+
+    fn freePreviewTexs(self: *Viewer) void {
+        for (&self.preview_texs) |*e| {
+            if (e.*) |pt| c.g_object_unref(pt.tex);
+            e.* = null;
+        }
+    }
+
     fn onPreviewSnapshot(ctx: ?*anyopaque, sn: *c.GtkSnapshot) void {
         const self: *Viewer = @ptrCast(@alignCast(ctx));
-        const tex = self.preview_tex orelse return;
+        if (self.preview_link == null) return;
+        const d = self.doc orelse return;
         const area = self.preview_area.?;
         const w: f64 = @floatFromInt(c.gtk_widget_get_width(area));
         const h: f64 = @floatFromInt(c.gtk_widget_get_height(area));
         canvas.pushClip(sn, 0, 0, w, h);
         if (self.recolor) canvas.pushNight(sn, document.night_paper, document.night_ink);
-        canvas.texture(sn, tex, 0, -self.preview_top * self.preview_k, 1 / self.dev, self.dev);
+        // Keep one kept page free, so rendering one never drops another on view.
+        var p: usize = self.preview_page;
+        var top = -self.preview_y;
+        var shown: usize = 0;
+        while (p < d.sizes.len and top < h and shown + 1 < self.preview_texs.len) : (p += 1) {
+            if (self.previewTex(d, p)) |tex| canvas.texture(sn, tex, 0, top, 1 / self.dev, self.dev);
+            top += self.previewPageH(d, p) + preview_gap;
+            shown += 1;
+        }
         if (self.recolor) canvas.popNight(sn);
         c.gtk_snapshot_pop(sn);
     }
 
+    /// Clicking the preview opens what it shows.
     fn onPreviewClick(_: ?*c.GtkGestureClick, _: c_int, _: f64, _: f64, data: ?*anyopaque) callconv(.c) void {
         const self: *Viewer = @ptrCast(@alignCast(data));
-        if (self.preview_link) |r| self.followLink(r);
+        if (self.preview_link == null) return;
+        const d = self.doc orelse return;
+        const page: usize = self.preview_page;
+        const y = self.preview_y * d.sizes[page].w / self.preview_w;
+        _ = self.hidePreview();
+        const lay = self.lay orelse return;
+        self.moveTo(self.tx, lay.top(page, self.scale) + y * self.scale, true);
     }
 
     /// Close the link preview; returns whether it was open.
@@ -773,12 +944,12 @@ pub const Viewer = struct {
         const open = self.preview_link != null;
         self.preview_link = null;
         self.preview_key = false;
+        self.preview_inside = false;
+        self.cancelPreviewHide();
         if (self.preview) |p| c.gtk_popover_popdown(p);
-        if (self.preview_tex) |t| c.g_object_unref(t);
-        self.preview_tex = null;
+        self.freePreviewTexs();
         return open;
     }
-
     /// Tooltip with the address of the external link under the pointer.
     fn linkTooltip(self: *Viewer, x: f64, y: f64, tip: ?*c.GtkTooltip) c.gboolean {
         const ref = self.linkAt(x, y) orelse return 0;
