@@ -18,8 +18,8 @@ Poppler and DjVuLibre.
 - Outline (table of contents) sidebar that you can use from the keyboard.
 - Links (PDF): click a link, or press f and type its label, to follow it. Rest the
   pointer on a link to a page, or press p and type its label, to preview
-  where it leads. Scroll the preview with the wheel or the scroll keys, and
-  click it to go there.
+  where it leads at the document's zoom. Scroll the preview with the wheel
+  or the scroll keys, and click it to go there.
 - Page thumbnails in the sidebar and in a full-window overview grid, and a
   thumbnailer so file managers can show PDF previews.
 - Tabs, and vim-style split panes inside each tab. See [Tabs and panes](#tabs-and-panes).

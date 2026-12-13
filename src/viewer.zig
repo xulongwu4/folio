@@ -28,6 +28,13 @@ fn lineStep() f64 {
     return config.current.scroll_step;
 }
 
+/// Pixels per point to render a page at, given the wanted value, within
+/// max_pixels.
+fn renderPx(s: layout.Size, px: f64) f64 {
+    const area = s.w * s.h * px * px;
+    return if (area > max_pixels) @sqrt(max_pixels / (s.w * s.h)) else px;
+}
+
 /// One zoom step multiplies the scale by this factor.
 fn zoomStep() f64 {
     return 1 + config.current.zoom_step / 100;
@@ -210,9 +217,13 @@ pub const Viewer = struct {
     preview_link: ?LinkRef = null,
     /// Pages rendered for the preview, kept while it scrolls.
     preview_texs: [4]?PreviewTex = .{ null, null, null, null },
-    /// Size of the popup in logical pixels; every page in it fits its width.
-    preview_w: f64 = 1,
+    /// Height of the popup in logical pixels.
     preview_h: f64 = 1,
+    /// The document's zoom when the preview opened, in pixels per point.
+    preview_k: f64 = 1,
+    /// Left edge of the popup, in pixels from the line through the
+    /// middle of the pages.
+    preview_x: f64 = 0,
     /// The page at the top of the popup, and how far down it the top is.
     preview_page: u32 = 0,
     preview_y: f64 = 0,
@@ -748,16 +759,20 @@ pub const Viewer = struct {
         };
         const d = self.doc orelse return;
         const size = d.sizes[t.page];
-        const w = std.math.clamp(self.view_w * 0.5, 240, 560);
-        const k = w / size.w;
-        const h = @min(w * 0.4, size.h * k);
+        const k = self.scale;
+        const pw = size.w * k;
+        const w = @max(1, @min(pw, self.view_w - 2 * layout.margin));
+        const h = @max(1, @min(self.view_h * 0.4, size.h * k));
         const top = if (t.y) |y| std.math.clamp(y - 8, 0, @max(0, size.h - h / k)) else 0;
         self.cancelPreviewHide();
         self.freePreviewTexs();
-        self.preview_w = w;
         self.preview_h = h;
         self.preview_page = @intCast(t.page);
         self.preview_y = top * k;
+        self.preview_k = k;
+        // Show the part of the page across from the middle of the view.
+        const off = std.math.clamp(self.x + (self.view_w - w) / 2 - self.pageLeft(t.page), 0, pw - w);
+        self.preview_x = off - pw / 2;
         self.preview_link = ref;
         self.preview_key = from_key;
         const pop = self.preview orelse self.makePreview();
@@ -811,10 +826,9 @@ pub const Viewer = struct {
         return pop;
     }
 
-    /// Height of a page in the preview, where every page fits its width.
+    /// Height of a page in the preview.
     fn previewPageH(self: *Viewer, d: *const Document, i: usize) f64 {
-        const s = d.sizes[i];
-        return s.h * self.preview_w / s.w;
+        return d.sizes[i].h * self.preview_k;
     }
 
     /// Scroll the open preview by dy pixels, across pages; returns whether
@@ -891,7 +905,7 @@ pub const Viewer = struct {
                 slot = i;
             }
         }
-        const sf = d.pageSurface(page, self.preview_w / d.sizes[page].w * self.dev) orelse return null;
+        const sf = d.pageSurface(page, renderPx(d.sizes[page], self.preview_k * self.dev)) orelse return null;
         const tex = render.textureOf(sf) orelse return null;
         if (self.preview_texs[slot]) |old| c.g_object_unref(old.tex);
         self.preview_texs[slot] = .{ .page = @intCast(page), .tex = tex };
@@ -919,7 +933,9 @@ pub const Viewer = struct {
         var top = -self.preview_y;
         var shown: usize = 0;
         while (p < d.sizes.len and top < h and shown + 1 < self.preview_texs.len) : (p += 1) {
-            if (self.previewTex(d, p)) |tex| canvas.texture(sn, tex, 0, top, 1 / self.dev, self.dev);
+            const pw = d.sizes[p].w * self.preview_k;
+            if (self.previewTex(d, p)) |tex|
+                canvas.texture(sn, tex, -pw / 2 - self.preview_x, top, pw / @as(f64, @floatFromInt(c.gdk_texture_get_width(tex))), self.dev);
             top += self.previewPageH(d, p) + preview_gap;
             shown += 1;
         }
@@ -931,9 +947,8 @@ pub const Viewer = struct {
     fn onPreviewClick(_: ?*c.GtkGestureClick, _: c_int, _: f64, _: f64, data: ?*anyopaque) callconv(.c) void {
         const self: *Viewer = @ptrCast(@alignCast(data));
         if (self.preview_link == null) return;
-        const d = self.doc orelse return;
         const page: usize = self.preview_page;
-        const y = self.preview_y * d.sizes[page].w / self.preview_w;
+        const y = self.preview_y / self.preview_k;
         _ = self.hidePreview();
         const lay = self.lay orelse return;
         self.moveTo(self.tx, lay.top(page, self.scale) + y * self.scale, true);
@@ -1640,9 +1655,7 @@ pub const Viewer = struct {
 
     fn wantPx(self: *const Viewer, i: usize) f64 {
         const s = self.lay.?.sizes[i];
-        const px = self.scale * self.dev;
-        const area = s.w * s.h * px * px;
-        return if (area > max_pixels) @sqrt(max_pixels / (s.w * s.h)) else px;
+        return renderPx(s, self.scale * self.dev);
     }
 
     fn needsRender(self: *const Viewer, i: usize) bool {
