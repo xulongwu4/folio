@@ -2,41 +2,58 @@ const std = @import("std");
 const text = @import("text.zig");
 const Rect = text.Rect;
 
-// Find the figure a link leads to, so a preview can show all of it.
+// Find the figure or table a link leads to, so a preview can show all of
+// it.
 //
 // LaTeX puts a figure's link target at its caption, which sits below the
 // figure, or with the caption package at the top of the float. Either way
 // the caption is the first line at or below the target that starts like
 // "Figure 3:". The figure fills the space above the caption, up to the
 // nearest line of body text or caption in the same column.
+//
+// A table's caption is usually above it, so the table is the rows below
+// the caption, up to body text, another caption or a wide gap. When there
+// are none, the caption is below the table and the rows are above it.
 
 const Line = struct {
     rect: Rect,
     /// Index of the first character that is not a space.
     first: usize,
     kind: Kind,
+    /// The widest gap between neighbouring characters; wide in table rows
+    /// that poppler reads as one line.
+    gap: f64 = 0,
 };
 
 const Kind = enum { text, figure, table };
 
 const pad: f64 = 4;
 
-/// The part of a page that holds the figure whose caption starts at or
-/// below (x, y), with the first line of the caption, or null when the
-/// target is not a figure. images are the areas of the page's raster
+/// The part of a page that holds the figure or table whose caption starts
+/// at or below (x, y), with its caption, or null when the target is
+/// neither. images are the areas of the page's raster
 /// images; all coordinates are page points with a top-left origin.
 pub fn find(gpa: std.mem.Allocator, t: text.PageText, images: []const Rect, page_w: f64, page_h: f64, x: ?f64, y: f64) !?Rect {
     const lines = try collectLines(gpa, t);
     defer gpa.free(lines);
     const body = bodyWidth(lines, page_w);
     const wide = body * 0.75;
+    // A line right below body text continues a paragraph, even when it
+    // starts like "Table 1.".
+    for (lines) |*l| {
+        if (l.kind == .text) continue;
+        for (lines) |m| {
+            const gap = l.rect.y1 - m.rect.y2;
+            if (gap > -1 and gap < (l.rect.y2 - l.rect.y1) * 0.6 and m.rect.x1 < l.rect.x2 and m.rect.x2 > l.rect.x1 and isBody(m, wide)) l.kind = .text;
+        }
+    }
 
     // The nearest caption below the target, in the column of the target.
     var cap: Line = undefined;
     var c: [2]f64 = undefined;
     var best = std.math.inf(f64);
     for (lines) |l| {
-        if (l.kind != .figure) continue;
+        if (l.kind == .text) continue;
         const dy = l.rect.y1 - y;
         if (dy < -6 or dy > page_h * 0.8 or dy >= best) continue;
         const lc = column(lines, l, wide, page_w);
@@ -61,10 +78,36 @@ pub fn find(gpa: std.mem.Allocator, t: text.PageText, images: []const Rect, page
         more = false;
         for (lines) |l| {
             const gap = l.rect.y1 - cap_y2;
-            if (gap <= -1 or gap > (cap.rect.y2 - cap.rect.y1) * 0.6 or !inCol(c, l.rect) or l.kind != .text) continue;
+            if (gap <= -1 or gap > (cap.rect.y2 - cap.rect.y1) * 0.6 or !inCol(c, l.rect) or l.kind != .text or isRow(lines, l, c)) continue;
             cap_y2 = l.rect.y2;
             more = true;
         }
+    }
+
+    if (cap.kind == .table) {
+        const h = cap.rect.y2 - cap.rect.y1;
+        // Rules above and below the rows are drawn, not text.
+        const tpad = @max(pad, h * 0.8);
+        var y1 = cap.rect.y1;
+        var y2 = cap_y2;
+        if (walk(lines, images, c, cap_y2, true, h, wide)) |e| {
+            y2 = e;
+        } else if (walk(lines, images, c, cap.rect.y1, false, h, wide)) |e| {
+            y1 = e;
+        } else return null;
+        var x1 = @min(cap.rect.x1, c[0]);
+        var x2 = @max(cap.rect.x2, c[1]);
+        for (lines) |l| {
+            if (l.rect.y1 < y1 - 1 or l.rect.y2 > y2 + 1 or !inCol(c, l.rect)) continue;
+            x1 = @min(x1, l.rect.x1);
+            x2 = @max(x2, l.rect.x2);
+        }
+        return .{
+            .x1 = @max(0, x1 - pad),
+            .y1 = @max(0, y1 - tpad),
+            .x2 = @min(page_w, x2 + pad),
+            .y2 = @min(page_h, y2 + tpad),
+        };
     }
 
     var bound: f64 = 0;
@@ -101,17 +144,68 @@ pub fn find(gpa: std.mem.Allocator, t: text.PageText, images: []const Rect, page
     };
 }
 
+/// How far a table reaches from a caption edge at y, downwards or upwards:
+/// the lines and images in the column, each within a little over two caption
+/// lines of the last, up to body text or another caption. Null when there
+/// are none.
+fn walk(lines: []const Line, images: []const Rect, c: [2]f64, y: f64, down: bool, h: f64, wide: f64) ?f64 {
+    var edge = y;
+    var found = false;
+    while (true) {
+        // The nearest line or image past the edge.
+        var best = std.math.inf(f64);
+        var far: f64 = edge;
+        var stop = false;
+        for (lines) |l| {
+            if (!inCol(c, l.rect)) continue;
+            const d = if (down) l.rect.y1 - edge else edge - l.rect.y2;
+            if (d <= -1 or d >= best) continue;
+            best = d;
+            far = if (down) l.rect.y2 else l.rect.y1;
+            stop = l.kind != .text or isBody(l, wide);
+        }
+        for (images) |r| {
+            if (!inCol(c, r)) continue;
+            const d = if (down) r.y1 - edge else edge - r.y2;
+            if (d <= -1 or d >= best) continue;
+            best = d;
+            far = if (down) r.y2 else r.y1;
+            stop = false;
+        }
+        if (stop or best > h * 2.2) break;
+        edge = if (down) @max(edge, far) else @min(edge, far);
+        found = true;
+    }
+    return if (found) edge else null;
+}
+
+/// Whether a line is a table row: it has a gap between cells, or poppler
+/// read the cells beside it as other lines.
+fn isRow(lines: []const Line, l: Line, c: [2]f64) bool {
+    if (l.gap >= l.rect.y2 - l.rect.y1) return true;
+    for (lines) |m| {
+        if (@abs(m.rect.y1 - l.rect.y1) < 2 and inCol(c, m.rect) and (m.rect.x1 >= l.rect.x2 or m.rect.x2 <= l.rect.x1)) return true;
+    }
+    return false;
+}
+
+/// Whether a line is body text: as wide as the text and without the gaps
+/// between table cells.
+fn isBody(l: Line, wide: f64) bool {
+    return l.kind == .text and width(l) >= wide and l.gap < l.rect.y2 - l.rect.y1;
+}
+
 /// The column a caption sits in: the body lines across from it, or the
 /// whole text block when there are none (a figure across two columns).
 fn column(lines: []const Line, cap: Line, wide: f64, page_w: f64) [2]f64 {
     const cx = cap.rect.centerX();
     var col: ?[2]f64 = null;
     for (lines) |l| {
-        if (l.kind != .text or width(l) < wide or l.rect.x1 > cx or l.rect.x2 < cx) continue;
+        if (!isBody(l, wide) or l.rect.x1 > cx or l.rect.x2 < cx) continue;
         col = widen(col, l.rect.x1, l.rect.x2);
     }
     if (col == null) for (lines) |l| {
-        if (l.kind == .text and width(l) >= wide) col = widen(col, l.rect.x1, l.rect.x2);
+        if (isBody(l, wide)) col = widen(col, l.rect.x1, l.rect.x2);
     };
     return col orelse .{ 0, page_w };
 }
@@ -155,6 +249,7 @@ fn collectLines(gpa: std.mem.Allocator, t: text.PageText) ![]Line {
     errdefer out.deinit(gpa);
     var cur: ?Line = null;
     var cur_line: u32 = 0;
+    var prev_x2: f64 = 0;
     for (t.chars, 0..) |ch, i| {
         if (cur != null and ch.line != cur_line) {
             try out.append(gpa, cur.?);
@@ -162,11 +257,13 @@ fn collectLines(gpa: std.mem.Allocator, t: text.PageText) ![]Line {
         }
         if (isSpace(ch.cp)) continue;
         if (cur) |*l| {
+            l.gap = @max(l.gap, ch.rect.x1 - prev_x2);
             l.rect = l.rect.unite(ch.rect);
         } else {
             cur = .{ .rect = ch.rect, .first = i, .kind = kindOf(t.chars[i..]) };
             cur_line = ch.line;
         }
+        prev_x2 = ch.rect.x2;
     }
     if (cur) |l| try out.append(gpa, l);
     return out.toOwnedSlice(gpa);
@@ -247,8 +344,8 @@ const Page = struct {
 test "kindOf" {
     const cases = [_]struct { []const u8, Kind }{
         .{ "Figure 3: A plot", .figure }, .{ "Fig. 2.1. Setup", .figure }, .{ "FIGURE S4 | Data", .figure },
-        .{ "Table 1. Results", .table },  .{ "Figure 3 shows", .text },    .{ "Figures 1 and 2", .text },
-        .{ "Figure 12", .text },          .{ "Fig.\u{a0}7: x", .figure },
+        .{ "Table 1. Results", .table },  .{ "Figure 3 shows", .text },    .{ "Table 2: x", .table },
+        .{ "Figures 1 and 2", .text },    .{ "Figure 12", .text },         .{ "Fig.\u{a0}7: x", .figure },
     };
     var p: Page = .{};
     defer p.deinit();
@@ -325,6 +422,65 @@ test "figure across both columns" {
     try std.testing.expectApproxEqAbs(@as(f64, 263), r.y2, 0.01);
     try std.testing.expectApproxEqAbs(@as(f64, 68), r.x1, 0.01);
     try std.testing.expectApproxEqAbs(@as(f64, 544), r.x2, 0.01);
+}
+
+test "table below its caption" {
+    var p: Page = .{};
+    defer p.deinit();
+    try p.body(72, 72, 20); // ends at y 309
+    try p.line("Table 1: Results.", 90, 330);
+    try p.line("Method    Acc", 80, 343);
+    try p.line("Baseline    71.2", 80, 360);
+    try p.line("Ours with tuning, a long row    80.4", 80, 372);
+    try p.body(72, 400, 20);
+    var t = try p.text_();
+    defer t.deinit(std.testing.allocator);
+    const r = (try find(std.testing.allocator, t, &.{}, 612, 792, 100, 325)).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 322.8), r.y1, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 388.2), r.y2, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 68), r.x1, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 306), r.x2, 0.01);
+}
+
+test "table above its caption" {
+    var p: Page = .{};
+    defer p.deinit();
+    try p.body(72, 72, 20); // ends at y 309
+    try p.line("Item    Count", 120, 335);
+    try p.line("Apples    3", 120, 350);
+    try p.line("Table 3: Counts.", 100, 375);
+    // A wide row of a table across both columns does not widen the column.
+    try p.line("Second dataset name    1.5    2.5    3.5    4.5    5.5", 150, 200);
+    try p.body(320, 72, 40);
+    try p.line("Table 4: Next.", 100, 400);
+    try p.line("Row    1", 100, 412);
+    try p.body(72, 440, 20);
+    var t = try p.text_();
+    defer t.deinit(std.testing.allocator);
+    const r = (try find(std.testing.allocator, t, &.{}, 612, 792, 100, 370)).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 327.8), r.y1, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 391.2), r.y2, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 306), r.x2, 0.01);
+    // Table 4 has its rows below its caption.
+    const r4 = (try find(std.testing.allocator, t, &.{}, 612, 792, 100, 397)).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 392.8), r4.y1, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f64, 428.2), r4.y2, 0.01);
+}
+
+test "a paragraph line that starts like a caption" {
+    var p: Page = .{};
+    defer p.deinit();
+    try p.body(72, 72, 5); // ends at y 129
+    try p.line("Table 1. Lorem ipsum dolor sit amet, consectet", 72, 132);
+    try p.body(72, 144, 5);
+    // A figure at the top of the right column, its target beside the line.
+    try p.line("Figure 1: Real.", 330, 260);
+    try p.body(310, 280, 5);
+    var t = try p.text_();
+    defer t.deinit(std.testing.allocator);
+    const img = [_]Rect{.{ .x1 = 320, .y1 = 125, .x2 = 520, .y2 = 250 }};
+    const r = (try find(std.testing.allocator, t, &img, 612, 792, 311, 119)).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 273), r.y2, 0.01);
 }
 
 test "not a figure" {
