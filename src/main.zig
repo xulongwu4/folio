@@ -13,6 +13,7 @@ pub fn main(init: std.process.Init) u8 {
 
 test {
     _ = @import("layout.zig");
+    _ = @import("bookmarks.zig");
     _ = @import("figure.zig");
     _ = @import("keymap.zig");
     _ = @import("commands.zig");

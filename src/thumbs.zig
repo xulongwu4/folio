@@ -5,6 +5,7 @@ const c = @import("c");
 const gtk = @import("gtk.zig");
 const document = @import("document.zig");
 const annotations = @import("annotations.zig");
+const bookmarks = @import("bookmarks.zig");
 const config = @import("config.zig");
 const viewer = @import("viewer.zig");
 const canvas = @import("canvas.zig");
@@ -44,6 +45,7 @@ pub const Thumbs = struct {
     listener: Listener = .{},
     doc: ?*const Document = null,
     store: ?*const annotations.Store = null,
+    marks: ?*const bookmarks.List = null,
     /// Wanted thumbnail width; thumbnails widen to fill the row.
     size: f64,
     recolor: bool = false,
@@ -117,10 +119,11 @@ pub const Thumbs = struct {
 
     // ----- state -----
 
-    pub fn setDocument(self: *Thumbs, doc: ?*const Document, store: ?*const annotations.Store) void {
+    pub fn setDocument(self: *Thumbs, doc: ?*const Document, store: ?*const annotations.Store, marks: ?*const bookmarks.List) void {
         self.clearCache();
         self.doc = doc;
         self.store = store;
+        self.marks = marks;
         self.current = 0;
         self.cursor = 0;
         self.hover = null;
@@ -170,7 +173,8 @@ pub const Thumbs = struct {
         c.gtk_widget_queue_draw(self.area);
     }
 
-    /// Annotations are drawn over the cached pages, so a redraw shows edits.
+    /// Annotations and bookmark ribbons are drawn over the cached pages, so a
+    /// redraw shows edits.
     pub fn annotsChanged(self: *Thumbs) void {
         c.gtk_widget_queue_draw(self.area);
     }
@@ -649,6 +653,10 @@ pub const Thumbs = struct {
             }
             if (self.hasAnnots(i, .normal)) self.drawAnnots(sn, i, box, pr[4], .normal);
             c.gtk_snapshot_pop(sn);
+            if (self.marks) |m| if (m.hasPage(i)) {
+                const rw = @min(8, w / 4);
+                canvas.ribbon(sn, accent, x + w - 2 * rw, y, rw, 1.75 * rw, true);
+            };
             if (i == self.current) canvas.border(sn, accent, x - 4.75, y - 4.75, w + 9.5, h + 9.5, 5.25, 2.5);
 
             var buf: [24]u8 = undefined;

@@ -1,5 +1,6 @@
 const std = @import("std");
 const text = @import("text.zig");
+const bookmarks = @import("bookmarks.zig");
 
 pub const Rect = text.Rect;
 
@@ -465,6 +466,7 @@ pub const FileFormat = struct {
     pdf: Fingerprint = .{},
     dirty: bool = false,
     annotations: []const Annot = &.{},
+    bookmarks: []const bookmarks.Bookmark = &.{},
 };
 
 /// One change. Changes with the same nonzero group undo together.
@@ -648,12 +650,13 @@ pub const Store = struct {
         return last;
     }
 
-    pub fn toJson(self: *const Store, gpa: std.mem.Allocator, uri: []const u8, fp: Fingerprint) ![]u8 {
+    pub fn toJson(self: *const Store, gpa: std.mem.Allocator, uri: []const u8, fp: Fingerprint, marks: []const bookmarks.Bookmark) ![]u8 {
         return std.json.Stringify.valueAlloc(gpa, FileFormat{
             .uri = uri,
             .pdf = fp,
             .dirty = self.dirty,
             .annotations = self.items.items,
+            .bookmarks = marks,
         }, .{ .whitespace = .indent_1 });
     }
 };
@@ -662,10 +665,18 @@ pub const Loaded = struct {
     pdf: Fingerprint,
     dirty: bool,
     items: []Annot,
+    /// The titles are owned.
+    bookmarks: []bookmarks.Bookmark = &.{},
 
     pub fn deinit(self: Loaded, gpa: std.mem.Allocator) void {
         for (self.items) |a| a.free(gpa);
         gpa.free(self.items);
+        self.freeBookmarks(gpa);
+    }
+
+    pub fn freeBookmarks(self: Loaded, gpa: std.mem.Allocator) void {
+        for (self.bookmarks) |b| gpa.free(b.title);
+        gpa.free(self.bookmarks);
     }
 };
 
@@ -685,7 +696,18 @@ pub fn fromJson(gpa: std.mem.Allocator, bytes: []const u8) !Loaded {
         items[i] = try a.clone(gpa);
         done += 1;
     }
-    return .{ .pdf = parsed.value.pdf, .dirty = parsed.value.dirty, .items = items };
+    const marks = try gpa.alloc(bookmarks.Bookmark, parsed.value.bookmarks.len);
+    var marks_done: usize = 0;
+    errdefer {
+        for (marks[0..marks_done]) |b| gpa.free(b.title);
+        gpa.free(marks);
+    }
+    for (parsed.value.bookmarks, 0..) |b, i| {
+        marks[i] = b;
+        marks[i].title = try gpa.dupe(u8, b.title);
+        marks_done += 1;
+    }
+    return .{ .pdf = parsed.value.pdf, .dirty = parsed.value.dirty, .items = items, .bookmarks = marks };
 }
 
 fn hl(page: u32, y: f64) Annot {
@@ -734,11 +756,19 @@ test "json round trip" {
         .color = 0x3584e4,
         .strokes = &.{&.{ .{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 } }},
     });
-    const json = try s.toJson(gpa, "file:///x.pdf", .{ .size = 10, .mtime = 99 });
+    const json = try s.toJson(gpa, "file:///x.pdf", .{ .size = 10, .mtime = 99 }, &.{
+        .{ .page = 4, .frac = 0.5, .title = "Proofs" },
+        .{ .page = 7, .mark = 'a' },
+    });
     defer gpa.free(json);
 
     const loaded = try fromJson(gpa, json);
     defer gpa.free(loaded.items);
+    defer loaded.freeBookmarks(gpa);
+    try std.testing.expectEqual(@as(usize, 2), loaded.bookmarks.len);
+    try std.testing.expectEqualStrings("Proofs", loaded.bookmarks[0].title);
+    try std.testing.expectEqual(@as(f64, 0.5), loaded.bookmarks[0].frac);
+    try std.testing.expectEqual(@as(u8, 'a'), loaded.bookmarks[1].mark);
     try std.testing.expect(loaded.dirty);
     try std.testing.expectEqual(@as(u64, 99), loaded.pdf.mtime);
     var t = Store.init(gpa);
@@ -757,7 +787,7 @@ test "text box fields survive json and offset" {
     defer store.deinit();
     const rect = [1]Rect{.{ .x1 = 10, .y1 = 20, .x2 = 60, .y2 = 40 }};
     const id = try store.add(.{ .kind = .freetext, .page = 1, .color = text_black, .rects = &rect, .contents = "hello", .font_size = 18, .box = .border, .width = 50, .font = "Figtree" });
-    const json = try store.toJson(gpa, "file:///x.pdf", .{});
+    const json = try store.toJson(gpa, "file:///x.pdf", .{}, &.{});
     defer gpa.free(json);
     const loaded = try fromJson(gpa, json);
     defer loaded.deinit(gpa);

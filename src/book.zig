@@ -1,15 +1,17 @@
-//! A document with its outline and annotations, shared by every pane
-//! that shows it.
+//! A document with its outline, annotations and bookmarks, shared by every
+//! pane that shows it.
 //!
-//! Annotations are kept in a sidecar file named after the SHA-256 of the
-//! PDF's contents, so they follow the file when it is moved, renamed or
-//! copied. An index maps each path to the contents Folio last saw there;
-//! it finds the unsaved annotations of a PDF that changed on disk.
+//! Annotations and bookmarks are kept in a sidecar file named after the
+//! SHA-256 of the PDF's contents, so they follow the file when it is moved,
+//! renamed or copied. An index maps each path to the contents Folio last saw
+//! there; it finds the unsaved annotations and the bookmarks of a PDF that
+//! changed on disk.
 const std = @import("std");
 const c = @import("c");
 const gtk = @import("gtk.zig");
 const document = @import("document.zig");
 const annotations = @import("annotations.zig");
+const bookmarks = @import("bookmarks.zig");
 
 const Document = document.Document;
 const gpa = std.heap.c_allocator;
@@ -23,6 +25,7 @@ pub const Book = struct {
     title: [*c]u8,
     outline: []document.OutlineItem = &.{},
     store: annotations.Store,
+    bookmarks: bookmarks.List,
     /// Fingerprint of the PDF the annotations belong to.
     fp: annotations.Fingerprint = .{},
     /// Hex SHA-256 of the PDF's contents: the name of the sidecar file.
@@ -35,6 +38,8 @@ pub const Book = struct {
     old_key: ?Key = null,
     /// Store version last written to the sidecar file.
     saved_version: u64 = 0,
+    /// Bookmark list version last written to the sidecar file.
+    saved_marks: u64 = 0,
     save_timeout: c_uint = 0,
     /// Number of panes showing the book.
     refs: u32 = 1,
@@ -59,6 +64,7 @@ pub const Book = struct {
             .uri = c.g_file_get_uri(file),
             .title = doc.title(),
             .store = annotations.Store.init(gpa),
+            .bookmarks = bookmarks.List.init(gpa),
         };
         self.path_key = hexSum(self.uri);
         books.append(gpa, self) catch {};
@@ -74,6 +80,7 @@ pub const Book = struct {
         self.save();
         if (std.mem.indexOfScalar(*Book, books.items, self)) |i| _ = books.swapRemove(i);
         self.store.deinit();
+        self.bookmarks.deinit();
         self.doc.deinit(gpa);
         Document.freeOutline(gpa, self.outline);
         c.g_free(self.uri);
@@ -94,18 +101,20 @@ pub const Book = struct {
         self.loadAnnots();
     }
 
-    /// Load annotations from the sidecar file, or from the PDF when no
-    /// sidecar belongs to it.
+    /// Load annotations and bookmarks from the sidecar file; the annotations
+    /// come from the PDF when no sidecar belongs to it.
     fn loadAnnots(self: *Book) void {
         self.fp = self.doc.fingerprint();
         self.key = contentKey(self.doc.file) orelse self.path_key;
         self.old_key = null;
         self.store.clear();
         self.saved_version = self.store.version;
+        self.bookmarks.adopt(&.{}) catch {};
+        self.saved_marks = self.bookmarks.version;
         // Annotations saved for exactly these contents, wherever the file was.
         if (self.readSidecar(self.key)) |loaded| {
             self.adopt(loaded);
-            if (self.store.items.items.len > 0 or self.store.dirty) indexPut(self.path_key, self.key);
+            if (!self.isEmpty()) indexPut(self.path_key, self.key);
             return;
         }
         // Annotations for this path: an earlier version of the file, or a
@@ -118,6 +127,12 @@ pub const Book = struct {
             const loaded = self.readSidecar(old) orelse continue;
             const same = loaded.pdf.size == self.fp.size and loaded.pdf.mtime == self.fp.mtime;
             if (!same and !loaded.dirty) {
+                // The annotations are those of other contents, but the
+                // bookmarks still belong to the file at this path.
+                if (self.bookmarks.items.items.len == 0 and loaded.bookmarks.len > 0) {
+                    self.bookmarks.adopt(loaded.bookmarks) catch {};
+                    self.saved_marks = self.bookmarks.version -% 1;
+                }
                 loaded.deinit(gpa);
                 continue;
             }
@@ -152,22 +167,31 @@ pub const Book = struct {
         self.store.adopt(loaded.items, loaded.dirty) catch {};
         gpa.free(loaded.items);
         self.saved_version = self.store.version;
+        self.bookmarks.adopt(loaded.bookmarks) catch {};
+        loaded.freeBookmarks(gpa);
+        self.saved_marks = self.bookmarks.version;
     }
 
-    /// Write the store to the sidecar file if it changed.
+    /// Nothing to keep in a sidecar file.
+    fn isEmpty(self: *const Book) bool {
+        return self.store.items.items.len == 0 and !self.store.dirty and self.bookmarks.items.items.len == 0;
+    }
+
+    /// Write the store and the bookmarks to the sidecar file if they changed.
     pub fn save(self: *Book) void {
         if (self.save_timeout != 0) _ = c.g_source_remove(self.save_timeout);
         self.save_timeout = 0;
-        if (self.store.version == self.saved_version) return;
+        if (self.store.version == self.saved_version and self.bookmarks.version == self.saved_marks) return;
         const path = sidecarPath(self.key);
         defer c.g_free(path);
-        if (self.store.items.items.len == 0 and !self.store.dirty) {
+        if (self.isEmpty()) {
             const file = c.g_file_new_for_path(path);
             defer c.g_object_unref(file);
             _ = c.g_file_delete(file, null, null);
             indexPut(self.path_key, null);
         } else {
-            const json = self.store.toJson(gpa, std.mem.span(@as([*:0]const u8, @ptrCast(self.uri))), self.fp) catch return;
+            const uri = std.mem.span(@as([*:0]const u8, @ptrCast(self.uri)));
+            const json = self.store.toJson(gpa, uri, self.fp, self.bookmarks.items.items) catch return;
             defer gpa.free(json);
             const dir = c.g_path_get_dirname(path);
             defer c.g_free(dir);
@@ -185,6 +209,7 @@ pub const Book = struct {
             self.old_key = null;
         }
         self.saved_version = self.store.version;
+        self.saved_marks = self.bookmarks.version;
     }
 
     /// Save the sidecar file shortly, so bursts of edits write once.
@@ -423,4 +448,45 @@ test "annotations follow the pdf" {
     b.release();
     try testing.expect(sidecarExists(changed));
     try testing.expect(!sidecarExists(path_key));
+
+    // Bookmarks are saved with the annotations.
+    b = try Book.acquire(fb, &err);
+    _ = try b.bookmarks.add(0, 0.25, "Start");
+    _ = try b.bookmarks.setMark('a', 0, 0.5);
+    b.release();
+    b = try Book.acquire(fb, &err);
+    try testing.expectEqual(@as(usize, 2), b.store.items.items.len);
+    try testing.expectEqual(@as(usize, 2), b.bookmarks.items.items.len);
+    try testing.expectEqualStrings("Start", b.bookmarks.items.items[0].title);
+    try testing.expectEqual(@as(u8, 'a'), b.bookmarks.items.items[1].mark);
+    b.release();
+
+    // Bookmarks alone keep a sidecar, and survive a change to the file on disk.
+    const c_path = c.g_build_filename(tmp, "c.pdf", @as(?*anyopaque, null));
+    defer c.g_free(c_path);
+    makePdf(c_path);
+    const fc = c.g_file_new_for_path(c_path).?;
+    defer c.g_object_unref(fc);
+    b = try Book.acquire(fc, &err);
+    _ = try b.bookmarks.add(0, 0, "");
+    const first = b.key;
+    b.release();
+    try testing.expect(sidecarExists(first));
+    const oc = c.g_file_append_to(fc, c.G_FILE_CREATE_NONE, null, &err) orelse return error.TestUnexpectedResult;
+    _ = c.g_output_stream_write_all(@ptrCast(oc), extra, extra.len, null, null, null);
+    _ = c.g_output_stream_close(@ptrCast(oc), null, null);
+    c.g_object_unref(oc);
+    b = try Book.acquire(fc, &err);
+    try testing.expect(!std.mem.eql(u8, &first, &b.key));
+    try testing.expectEqual(@as(usize, 1), b.bookmarks.items.items.len);
+    try testing.expect(b.notice == null);
+    const second = b.key;
+    b.release();
+    try testing.expect(sidecarExists(second));
+
+    // Removing the last bookmark removes the sidecar.
+    b = try Book.acquire(fc, &err);
+    b.bookmarks.remove(0);
+    b.release();
+    try testing.expect(!sidecarExists(second));
 }

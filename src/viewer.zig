@@ -9,6 +9,7 @@ const document = @import("document.zig");
 const text = @import("text.zig");
 const figure = @import("figure.zig");
 const annotations = @import("annotations.zig");
+const bookmarks = @import("bookmarks.zig");
 const freetext = @import("freetext.zig");
 const config = @import("config.zig");
 const canvas = @import("canvas.zig");
@@ -197,6 +198,8 @@ pub const Viewer = struct {
     last_scale: f64 = 0,
 
     store: ?*annotations.Store = null,
+    /// Bookmarks to mark on the pages.
+    marks: ?*const bookmarks.List = null,
     /// Text layers, loaded on first use.
     texts: []?text.PageText = &.{},
     mode: Mode = .normal,
@@ -513,6 +516,13 @@ pub const Viewer = struct {
         self.moveTo(self.tx, lay.top(p, self.scale) - page_pad, true);
     }
 
+    /// Jump to a place on a page: frac as in layout.ViewState.
+    pub fn gotoFrac(self: *Viewer, page: usize, frac: f64) void {
+        const lay = self.lay orelse return;
+        const p = @min(page, lay.count() - 1);
+        self.moveTo(self.tx, lay.top(p, self.scale) + frac * lay.height(p, self.scale) - page_pad, true);
+    }
+
     /// Jump to y points below the top of a page (outline targets).
     pub fn gotoPoint(self: *Viewer, page: usize, y: f64) void {
         const lay = self.lay orelse return;
@@ -607,6 +617,15 @@ pub const Viewer = struct {
 
     pub fn setStore(self: *Viewer, store: ?*annotations.Store) void {
         self.store = store;
+        c.gtk_widget_queue_draw(self.area);
+    }
+
+    pub fn setBookmarks(self: *Viewer, list: ?*const bookmarks.List) void {
+        self.marks = list;
+        c.gtk_widget_queue_draw(self.area);
+    }
+
+    pub fn bookmarksChanged(self: *Viewer) void {
         c.gtk_widget_queue_draw(self.area);
     }
 
@@ -1805,6 +1824,7 @@ pub const Viewer = struct {
                 c.gtk_snapshot_pop(sn);
             }
             c.gtk_snapshot_pop(sn);
+            self.drawBookmarks(sn, i, page_box);
 
             const b = self.overlayBounds(i, left, top, page_box, .normal) orelse continue;
             const v = canvas.intersect(b, view) orelse continue;
@@ -1818,6 +1838,20 @@ pub const Viewer = struct {
             self.drawEraser(cr, i);
         }
         self.drawScrollbar(sn, lay);
+    }
+
+    /// A ribbon on the right edge of the page at each bookmarked place.
+    fn drawBookmarks(self: *const Viewer, sn: *c.GtkSnapshot, page: usize, box: [4]f64) void {
+        const list = self.marks orelse return;
+        const w = @min(22, box[2]);
+        const h = @min(12, box[3]);
+        const color = canvas.rgbaF(self.accent[0], self.accent[1], self.accent[2], 1);
+        for (list.items.items) |b| {
+            if (b.page != page) continue;
+            const y = box[1] + @min(b.frac * box[3], box[3] - h);
+            if (y + h < 0 or y > self.view_h) continue;
+            canvas.ribbon(sn, color, box[0] + box[2] - w, y, w, h, false);
+        }
     }
 
     /// The ring of the eraser under the pointer.

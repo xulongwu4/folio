@@ -5,6 +5,7 @@
 const std = @import("std");
 const text = @import("text.zig");
 const Kind = @import("annotations.zig").Kind;
+const bookmarks = @import("bookmarks.zig");
 
 pub const Special = enum { none, up, down, left, right, page_up, page_down, home, end, escape, tab, delete, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12 };
 
@@ -89,6 +90,13 @@ pub const Action = union(enum) {
     tab_prev: u32,
     /// Tab number, from 1.
     tab_goto: u32,
+    add_bookmark,
+    toggle_bookmarks,
+    next_bookmark: u32,
+    prev_bookmark: u32,
+    /// Letter of the mark.
+    set_mark: u8,
+    goto_mark: u8,
 };
 
 /// Actions that keys can be bound to; the config file names them with
@@ -161,6 +169,12 @@ pub const Id = enum {
     pane_prev,
     pane_only,
     pane_equalize,
+    bookmark,
+    bookmarks,
+    bookmark_next,
+    bookmark_prev,
+    mark,
+    goto_mark,
 };
 
 /// Default keys of each action, separated by spaces.
@@ -233,6 +247,12 @@ pub fn defaultKeys(id: Id) []const u8 {
         .pane_prev => "<C-w>W <C-w>p",
         .pane_only => "<C-w>o",
         .pane_equalize => "<C-w>=",
+        .bookmark => "M",
+        .bookmarks => "B",
+        .bookmark_next => "gb",
+        .bookmark_prev => "gB",
+        .mark => "m",
+        .goto_mark => "' `",
     };
 }
 
@@ -299,6 +319,13 @@ pub fn toAction(id: Id, n: u32, counted: bool) Action {
         .pane_prev => .{ .pane = .prev },
         .pane_only => .{ .pane = .only },
         .pane_equalize => .{ .pane = .equalize },
+        .bookmark => .add_bookmark,
+        .bookmarks => .toggle_bookmarks,
+        .bookmark_next => .{ .next_bookmark = n },
+        .bookmark_prev => .{ .prev_bookmark = n },
+        // Keymap.feed fills in the letter from the next key.
+        .mark => .{ .set_mark = 0 },
+        .goto_mark => .{ .goto_mark = 0 },
     };
 }
 
@@ -678,6 +705,8 @@ pub const Keymap = struct {
     count: u32 = 0,
     typed: [max_seq]Key = undefined,
     len: u8 = 0,
+    /// The mark action that waits for its letter.
+    wait: ?Id = null,
 
     pub fn reset(self: *Keymap) void {
         self.* = .{};
@@ -699,6 +728,12 @@ pub const Keymap = struct {
     pub fn feed(self: *Keymap, raw: Key) ?Action {
         const key = normalize(raw);
         const plain = !key.ctrl and key.special == .none;
+        if (self.wait) |id| {
+            self.reset();
+            if (!plain or !bookmarks.isMark(key.char)) return null;
+            const letter: u8 = @intCast(key.char);
+            return if (id == .mark) .{ .set_mark = letter } else .{ .goto_mark = letter };
+        }
         if (self.len == 0 and plain and key.char >= '0' and key.char <= '9' and (key.char != '0' or self.count > 0)) {
             self.count = @min(self.count * 10 + @as(u32, @intCast(key.char - '0')), 999_999);
             return null;
@@ -707,6 +742,10 @@ pub const Keymap = struct {
         self.len += 1;
         const r = lookup(Id, normal_bindings, self.typed[0..self.len]);
         if (r.exact) |id| {
+            if (id == .mark or id == .goto_mark) {
+                self.wait = id;
+                return null;
+            }
             const counted = self.count > 0;
             const n: u32 = if (counted) self.count else 1;
             self.reset();
@@ -943,6 +982,31 @@ test "annotation keys" {
     try testing.expectEqual(@as(?u8, 2), drawKey(.{ .char = '3' }).?.color());
     try testing.expectEqual(DrawId.done, drawKey(.{ .special = .escape }).?);
     try testing.expectEqual(@as(?DrawId, null), drawKey(.{ .char = 'j' }));
+}
+
+test "bookmark and mark keys" {
+    var km: Keymap = .{};
+    try testing.expectEqual(Action.add_bookmark, feedAll(&km, "M").?);
+    try testing.expectEqual(Action.toggle_bookmarks, feedAll(&km, "B").?);
+    try testing.expectEqual(Action{ .next_bookmark = 1 }, feedAll(&km, "gb").?);
+    try testing.expectEqual(Action{ .prev_bookmark = 3 }, feedAll(&km, "3gB").?);
+    // A mark key waits for its letter.
+    try testing.expectEqual(@as(?Action, null), feedAll(&km, "m"));
+    try testing.expect(km.isPending());
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("m", km.describe(&buf));
+    try testing.expectEqual(Action{ .set_mark = 'a' }, feedAll(&km, "a").?);
+    try testing.expect(!km.isPending());
+    try testing.expectEqual(Action{ .goto_mark = 'Q' }, feedAll(&km, "'Q").?);
+    try testing.expectEqual(Action{ .goto_mark = 'j' }, feedAll(&km, "`j").?);
+    // Anything but a letter cancels, and is not a count or a binding.
+    try testing.expectEqual(@as(?Action, null), feedAll(&km, "m5"));
+    try testing.expect(!km.isPending());
+    try testing.expectEqual(@as(?Action, null), feedAll(&km, "'"));
+    try testing.expectEqual(@as(?Action, null), km.feed(.{ .special = .escape }));
+    try testing.expectEqual(@as(?Action, null), feedAll(&km, "m"));
+    try testing.expectEqual(@as(?Action, null), km.feed(.{ .char = 'a', .ctrl = true }));
+    try testing.expectEqual(Action{ .scroll_down = 1 }, feedAll(&km, "j").?);
 }
 
 test "tab and pane keys" {

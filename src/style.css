@@ -167,10 +167,15 @@ button.swatch:hover {
   font-size: 0.85em;
 }
 
-/* Sidebar tabs: keep a gap between each icon and its label, which some
-   themes remove. */
-.side-switcher button.toggle > stack > box.wide {
-  border-spacing: 6px;
+/* Sidebar tabs: four of them fit the sidebar with the icons above the
+   labels, no padding beside the labels and a slightly smaller font. */
+.side-switcher button.toggle,
+.side-switcher button.toggle > stack > box.narrow {
+  padding-left: 0;
+  padding-right: 0;
+}
+.side-switcher button.toggle label {
+  font-size: 0.9em;
 }
 
 /* A soft shadow from the sidebar onto the pages, which share its color. */

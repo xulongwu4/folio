@@ -1,6 +1,6 @@
 //! Application, windows, tabs and panes. A window holds tabs; each tab
 //! holds a tree of panes (GtkPaned); each pane shows one book (document
-//! plus annotations), which panes showing the same file share.
+//! plus annotations and bookmarks), which panes showing the same file share.
 const std = @import("std");
 const c = @import("c");
 const gtk = @import("gtk.zig");
@@ -11,6 +11,7 @@ const document = @import("document.zig");
 const viewer_mod = @import("viewer.zig");
 const Viewer = viewer_mod.Viewer;
 const annotations = @import("annotations.zig");
+const bookmarks = @import("bookmarks.zig");
 const freetext = @import("freetext.zig");
 const Book = @import("book.zig").Book;
 const Session = @import("session.zig").Session;
@@ -397,15 +398,33 @@ fn refreshReaders(book: *Book) void {
     };
 }
 
+/// Save and redraw after the bookmarks of a book changed.
+fn bookmarksEdited(book: *Book) void {
+    book.scheduleSave();
+    for (panes.items) |p| if (p.book == book) {
+        p.viewer.bookmarksChanged();
+        if (p.overview) |t| t.annotsChanged();
+    };
+    for (readers.items) |r| if (r.shown_book == book) {
+        r.rebuildBookmarkList();
+        r.thumbs.annotsChanged();
+    };
+}
+
 /// Stop showing a book that is about to be freed.
 fn forgetBook(book: *Book) void {
     for (readers.items) |r| if (r.shown_book == book and !r.closing) {
         r.shown_book = null;
         r.loadOutline();
         r.rebuildAnnotList();
+        r.rebuildBookmarkList();
         r.syncThumbs();
     };
 }
+
+/// A place in a document: a page and the offset inside it as a fraction of
+/// its height.
+const Place = struct { page: u32, frac: f64 };
 
 /// One document view inside a tab.
 const Pane = struct {
@@ -431,6 +450,10 @@ const Pane = struct {
     pill_timeout: c_uint = 0,
     save_timeout: c_uint = 0,
     shown_page: usize = std.math.maxInt(usize),
+    /// The bookmarked place the view last jumped to, and the view right after
+    /// the jump. While the view stays there, the place in view is the
+    /// bookmark's, also where the document ends before the view gets that far.
+    jumped: ?struct { place: Place, view: Place } = null,
 
     sel_pop: *c.GtkPopover,
     annot_pop: *c.GtkPopover,
@@ -824,7 +847,7 @@ const Pane = struct {
             self.overview = t;
             break :blk t;
         };
-        if (t.doc != &b.doc) t.setDocument(&b.doc, &b.store);
+        if (t.doc != &b.doc) t.setDocument(&b.doc, &b.store, &b.bookmarks);
         const st = uiStyle();
         t.setStyle(st.dark, st.accent);
         t.setRecolor(v.recolor);
@@ -919,10 +942,12 @@ const Pane = struct {
     fn reattach(self: *Pane, st: ?layout.ViewState) void {
         const b = self.book.?;
         self.viewer.setStore(&b.store);
+        self.viewer.setBookmarks(&b.bookmarks);
+        self.jumped = null;
         c.gtk_stack_set_visible_child_name(self.stack, if (self.overview_shown) "overview" else "doc");
         self.viewer.setDocument(&b.doc, st);
         if (self.overview) |t| {
-            t.setDocument(&b.doc, &b.store);
+            t.setDocument(&b.doc, &b.store, &b.bookmarks);
             t.setCurrent(self.viewer.currentPage());
         }
         onModeChanged(self);
@@ -936,7 +961,8 @@ const Pane = struct {
         c.gtk_popover_popdown(self.annot_pop);
         self.viewer.setDocument(null, null);
         self.viewer.setStore(null);
-        if (self.overview) |t| t.setDocument(null, null);
+        self.viewer.setBookmarks(null);
+        if (self.overview) |t| t.setDocument(null, null, null);
     }
 
     /// Save the reading position and let go of the book.
@@ -1014,6 +1040,82 @@ const Pane = struct {
         const count = self.viewer.pageCount();
         if (n < 1 or n > count) return self.toast("No page {d}; the document has {d} pages", .{ n, count });
         self.viewer.gotoPage(n - 1);
+    }
+
+    // ----- bookmarks -----
+
+    /// The place in view, as a bookmark records it.
+    fn place(self: *Pane) Place {
+        const st = self.viewer.state();
+        if (self.jumped) |j| {
+            if (j.view.page == st.page and @abs(j.view.frac - st.frac) < bookmarks.tolerance / 4.0) return j.place;
+            self.jumped = null;
+        }
+        return .{ .page = st.page, .frac = st.frac };
+    }
+
+    fn gotoBookmark(self: *Pane, index: usize) void {
+        const b = self.book.?.bookmarks.items.items[index];
+        self.viewer.gotoFrac(b.page, b.frac);
+        const st = self.viewer.state();
+        self.jumped = .{ .place = .{ .page = b.page, .frac = b.frac }, .view = .{ .page = st.page, .frac = st.frac } };
+    }
+
+    /// Bookmark the place in view; a place that has a bookmark loses it.
+    fn toggleBookmark(self: *Pane) void {
+        const book = self.book.?;
+        const at = self.place();
+        if (book.bookmarks.at(at.page, at.frac)) |i| return self.removeBookmark(i);
+        _ = book.bookmarks.add(at.page, at.frac, "") catch return;
+        bookmarksEdited(book);
+        self.toast("Bookmarked page {d}", .{at.page + 1});
+    }
+
+    /// Bookmark the place in view under a title, or rename its bookmark.
+    fn nameBookmark(self: *Pane, title: []const u8) void {
+        const book = self.book.?;
+        const at = self.place();
+        const had = book.bookmarks.at(at.page, at.frac);
+        if (had != null and title.len == 0) return self.toast("This place is already bookmarked", .{});
+        _ = book.bookmarks.add(at.page, at.frac, title) catch return;
+        bookmarksEdited(book);
+        if (had != null) return self.toast("Bookmark renamed", .{});
+        self.toast("Bookmarked page {d}", .{at.page + 1});
+    }
+
+    fn removeBookmark(self: *Pane, index: usize) void {
+        const book = self.book.?;
+        book.bookmarks.remove(index);
+        bookmarksEdited(book);
+        self.toast("Bookmark removed", .{});
+    }
+
+    fn removeBookmarkHere(self: *Pane) void {
+        const at = self.place();
+        const i = self.book.?.bookmarks.at(at.page, at.frac) orelse return self.toast("No bookmark here", .{});
+        self.removeBookmark(i);
+    }
+
+    fn stepBookmark(self: *Pane, forward: bool, n: u32) void {
+        const list = &self.book.?.bookmarks;
+        const at = self.place();
+        const i = (if (forward) list.next(at.page, at.frac, n) else list.prev(at.page, at.frac, n)) orelse
+            return self.toast("No bookmarks; press M to add one", .{});
+        self.gotoBookmark(i);
+    }
+
+    fn setMark(self: *Pane, letter: u8) void {
+        const book = self.book.?;
+        const at = self.place();
+        _ = book.bookmarks.setMark(letter, at.page, at.frac) catch return;
+        bookmarksEdited(book);
+        var buf: [16]u8 = undefined;
+        self.showPill(gtk.printZ(&buf, "Mark {c}", .{letter}));
+    }
+
+    fn gotoMark(self: *Pane, letter: u8) void {
+        const i = self.book.?.bookmarks.findMark(letter) orelse return self.toast("Mark {c} is not set", .{letter});
+        self.gotoBookmark(i);
     }
 
     fn stepMatch(self: *Pane, forward: bool, n: u32) void {
@@ -1841,6 +1943,8 @@ const Reader = struct {
     side_stack: *c.AdwViewStack,
     annot_stack: *c.GtkStack,
     annot_list: *c.GtkListBox,
+    mark_stack: *c.GtkStack,
+    mark_list: *c.GtkListBox,
     /// Page thumbnails in the sidebar.
     thumbs: *Thumbs,
     /// Annotation id of each list row.
@@ -1903,6 +2007,22 @@ const Reader = struct {
         _ = c.gtk_stack_add_named(annot_stack, annot_scroll, "list");
         _ = c.gtk_stack_add_named(annot_stack, no_annots, "empty");
         c.gtk_stack_set_visible_child_name(annot_stack, "empty");
+        // Sidebar: bookmarks.
+        const mark_list: *c.GtkListBox = @ptrCast(c.gtk_list_box_new());
+        gtk.addClass(mark_list, "navigation-sidebar");
+        gtk.addClass(mark_list, "outline");
+        const mark_scroll = c.gtk_scrolled_window_new();
+        c.gtk_scrolled_window_set_policy(@ptrCast(@alignCast(mark_scroll)), c.GTK_POLICY_NEVER, c.GTK_POLICY_AUTOMATIC);
+        c.gtk_scrolled_window_set_child(@ptrCast(@alignCast(mark_scroll)), @ptrCast(@alignCast(mark_list)));
+        const no_marks = c.adw_status_page_new();
+        c.adw_status_page_set_icon_name(@ptrCast(@alignCast(no_marks)), "user-bookmarks-symbolic");
+        c.adw_status_page_set_title(@ptrCast(@alignCast(no_marks)), "No Bookmarks");
+        c.adw_status_page_set_description(@ptrCast(@alignCast(no_marks)), "Press M to bookmark this place or m and a letter to mark it");
+        gtk.addClass(no_marks, "compact");
+        const mark_stack: *c.GtkStack = @ptrCast(c.gtk_stack_new());
+        _ = c.gtk_stack_add_named(mark_stack, mark_scroll, "list");
+        _ = c.gtk_stack_add_named(mark_stack, no_marks, "empty");
+        c.gtk_stack_set_visible_child_name(mark_stack, "empty");
 
         const side_stack: *c.AdwViewStack = @ptrCast(c.adw_view_stack_new());
         gtk.addClass(side_stack, "side-content");
@@ -1911,10 +2031,11 @@ const Reader = struct {
         const thumbs = try Thumbs.create(gpa, 104);
         errdefer thumbs.destroy();
         _ = c.adw_view_stack_add_titled_with_icon(side_stack, thumbs.area, "pages", "Pages", "view-grid-symbolic");
+        _ = c.adw_view_stack_add_titled_with_icon(side_stack, @ptrCast(@alignCast(mark_stack)), "bookmarks", "Bookmarks", "user-bookmarks-symbolic");
         _ = c.adw_view_stack_add_titled_with_icon(side_stack, @ptrCast(@alignCast(annot_stack)), "annotations", "Notes", "document-edit-symbolic");
         const switcher = c.adw_view_switcher_new();
         c.adw_view_switcher_set_stack(@ptrCast(@alignCast(switcher)), side_stack);
-        c.adw_view_switcher_set_policy(@ptrCast(@alignCast(switcher)), c.ADW_VIEW_SWITCHER_POLICY_WIDE);
+        c.adw_view_switcher_set_policy(@ptrCast(@alignCast(switcher)), c.ADW_VIEW_SWITCHER_POLICY_NARROW);
         gtk.addClass(switcher, "side-switcher");
         const side_view = c.adw_toolbar_view_new();
         const side_header = c.adw_header_bar_new();
@@ -2066,6 +2187,8 @@ const Reader = struct {
             .side_stack = side_stack,
             .annot_stack = annot_stack,
             .annot_list = annot_list,
+            .mark_stack = mark_stack,
+            .mark_list = mark_list,
             .thumbs = thumbs,
             .bar = bar,
             .bar_prompt = bar_prompt,
@@ -2080,6 +2203,7 @@ const Reader = struct {
 
         gtk.connect(outline_list, "row-activated", &onOutlineActivated, self);
         gtk.connect(annot_list, "row-activated", &onAnnotActivated, self);
+        gtk.connect(mark_list, "row-activated", &onBookmarkActivated, self);
         gtk.connect(recolor_btn, "toggled", &onRecolorToggled, self);
         gtk.connect(search_btn, "clicked", &onSearchClicked, self);
         gtk.connect(draw_btn, "toggled", &onDrawToggled, self);
@@ -2138,7 +2262,7 @@ const Reader = struct {
     /// Point the Pages sidebar at the book it should show.
     fn syncThumbs(self: *Reader) void {
         const b = self.shown_book;
-        self.thumbs.setDocument(if (b) |x| &x.doc else null, if (b) |x| &x.store else null);
+        self.thumbs.setDocument(if (b) |x| &x.doc else null, if (b) |x| &x.store else null, if (b) |x| &x.bookmarks else null);
         if (self.active) |p| if (p.book != null and p.book == b) self.thumbs.setCurrent(p.viewer.currentPage());
     }
 
@@ -2219,6 +2343,7 @@ const Reader = struct {
             self.shown_book = p.book;
             self.loadOutline();
             self.rebuildAnnotList();
+            self.rebuildBookmarkList();
             self.syncThumbs();
         } else if (p.book != null) self.thumbs.setCurrent(p.viewer.currentPage());
         self.updateTitle();
@@ -2539,6 +2664,7 @@ const Reader = struct {
         c.adw_view_stack_set_visible_child_name(self.side_stack, name);
         c.adw_overlay_split_view_set_show_sidebar(self.split, 1);
         if (name[0] == 'a') return self.focusAnnotRow();
+        if (name[0] == 'b') return self.focusBookmarkRow();
         if (name[0] == 'p') {
             if (self.active) |p| if (p.book != null) self.thumbs.cursorTo(p.viewer.currentPage());
             _ = c.gtk_widget_grab_focus(self.thumbs.area);
@@ -2666,6 +2792,78 @@ const Reader = struct {
         const id = self.annot_ids.items[idx];
         p.viewer.revealAnnot(id);
         p.viewer.selectAnnot(id);
+        if (c.adw_overlay_split_view_get_collapsed(self.split) != 0) self.hideOutline();
+    }
+
+    fn rebuildBookmarkList(self: *Reader) void {
+        c.gtk_list_box_remove_all(self.mark_list);
+        const items: []const bookmarks.Bookmark = if (self.shown_book) |b| b.bookmarks.items.items else &.{};
+        for (items) |b| {
+            var buf: [32]u8 = undefined;
+            const title = c.g_strndup(b.title.ptr, b.title.len);
+            defer c.g_free(title);
+            const text: [*c]const u8 = if (b.title.len > 0) title else gtk.printZ(&buf, "Page {d}", .{b.page + 1}).ptr;
+            const name = c.gtk_label_new(text);
+            c.gtk_label_set_xalign(@ptrCast(@alignCast(name)), 0);
+            c.gtk_label_set_ellipsize(@ptrCast(@alignCast(name)), c.PANGO_ELLIPSIZE_END);
+            c.gtk_widget_set_hexpand(name, 1);
+            c.gtk_widget_set_tooltip_text(name, text);
+            const row = c.gtk_box_new(c.GTK_ORIENTATION_HORIZONTAL, 12);
+            gtk.addClass(row, "outline-row");
+            c.gtk_box_append(@ptrCast(@alignCast(row)), name);
+            if (b.mark != 0) {
+                const mark = c.gtk_label_new(gtk.printZ(&buf, "'{c}", .{b.mark}));
+                gtk.addClass(mark, "dim-label");
+                gtk.addClass(mark, "monospace");
+                c.gtk_widget_set_tooltip_text(mark, "Mark");
+                c.gtk_box_append(@ptrCast(@alignCast(row)), mark);
+            }
+            const num = c.gtk_label_new(gtk.printZ(&buf, "{d}", .{b.page + 1}));
+            gtk.addClass(num, "dim-label");
+            gtk.addClass(num, "numeric");
+            c.gtk_box_append(@ptrCast(@alignCast(row)), num);
+            c.gtk_list_box_append(self.mark_list, row);
+        }
+        c.gtk_stack_set_visible_child_name(self.mark_stack, if (items.len > 0) "list" else "empty");
+    }
+
+    /// Focus the list row of the last bookmark up to the place in view.
+    fn focusBookmarkRow(self: *Reader) void {
+        const p = self.active orelse return;
+        const book = p.book orelse return;
+        const at = p.place();
+        var best: usize = 0;
+        for (book.bookmarks.items.items, 0..) |b, i| {
+            if (b.page < at.page or (b.page == at.page and b.frac < at.frac + bookmarks.tolerance)) best = i;
+        }
+        self.focusBookmark(best);
+    }
+
+    fn focusBookmark(self: *Reader, idx: usize) void {
+        const row = c.gtk_list_box_get_row_at_index(self.mark_list, @intCast(idx)) orelse return;
+        c.gtk_list_box_select_row(self.mark_list, row);
+        _ = c.gtk_widget_grab_focus(@ptrCast(@alignCast(row)));
+    }
+
+    fn deleteBookmarkRow(self: *Reader) void {
+        const p = self.active orelse return;
+        const book = p.book orelse return;
+        const row = c.gtk_list_box_get_selected_row(self.mark_list) orelse return;
+        const idx: usize = @intCast(c.gtk_list_box_row_get_index(row));
+        if (idx >= book.bookmarks.items.items.len) return;
+        p.removeBookmark(idx);
+        const n = book.bookmarks.items.items.len;
+        if (n == 0) return self.hideOutline();
+        self.focusBookmark(@min(idx, n - 1));
+    }
+
+    fn onBookmarkActivated(_: ?*anyopaque, row: ?*c.GtkListBoxRow, data: ?*anyopaque) callconv(.c) void {
+        const self = from(data);
+        const p = self.active orelse return;
+        const book = p.book orelse return;
+        const idx: usize = @intCast(c.gtk_list_box_row_get_index(row));
+        if (idx >= book.bookmarks.items.items.len) return;
+        p.gotoBookmark(idx);
         if (c.adw_overlay_split_view_get_collapsed(self.split) != 0) self.hideOutline();
     }
 
@@ -2962,6 +3160,9 @@ const Reader = struct {
             .annotations => self.toggleSidebar("annotations"),
             .pages => self.toggleSidebar("pages"),
             .overview => pane.toggleOverview(),
+            .bookmark => |title| if (pane.book != null) pane.nameBookmark(title),
+            .bookmarks => self.toggleSidebar("bookmarks"),
+            .delbookmark => if (pane.book != null) pane.removeBookmarkHere(),
             .tabsheader => |m| {
                 tabs_header = m orelse if (tabs_header == .auto) .never else .auto;
                 for (readers.items) |r| r.syncTabBar();
@@ -3019,6 +3220,20 @@ const Reader = struct {
                 return 1;
             },
             c.GDK_KEY_Escape, c.GDK_KEY_A, c.GDK_KEY_Tab => {
+                self.hideOutline();
+                return 1;
+            },
+            else => {},
+        };
+        if (self.listFocused(self.mark_list)) switch (keyval) {
+            c.GDK_KEY_j => return emitMove(self.mark_list, 1),
+            c.GDK_KEY_k => return emitMove(self.mark_list, -1),
+            c.GDK_KEY_Up, c.GDK_KEY_Down, c.GDK_KEY_Return, c.GDK_KEY_KP_Enter, c.GDK_KEY_Home, c.GDK_KEY_End, c.GDK_KEY_Page_Up, c.GDK_KEY_Page_Down => return 0,
+            c.GDK_KEY_d, c.GDK_KEY_x, c.GDK_KEY_Delete => {
+                self.deleteBookmarkRow();
+                return 1;
+            },
+            c.GDK_KEY_Escape, c.GDK_KEY_B, c.GDK_KEY_Tab => {
                 self.hideOutline();
                 return 1;
             },
@@ -3100,6 +3315,12 @@ const Reader = struct {
             .toggle_annotations => self.toggleSidebar("annotations"),
             .toggle_pages => self.toggleSidebar("pages"),
             .toggle_overview => p.toggleOverview(),
+            .add_bookmark => p.toggleBookmark(),
+            .toggle_bookmarks => self.toggleSidebar("bookmarks"),
+            .next_bookmark => |n| p.stepBookmark(true, n),
+            .prev_bookmark => |n| p.stepBookmark(false, n),
+            .set_mark => |letter| p.setMark(letter),
+            .goto_mark => |letter| p.gotoMark(letter),
             .delete_annot => p.deleteAnnot(v.selectedAnnot()),
             .edit_annot => if (v.selectedAnnot()) |id| p.openNote(.{ .annot = id }) else self.toast("Select an annotation first", .{}),
             .undo => |n| p.undoRedo(true, n),
@@ -3640,6 +3861,13 @@ const help_sections = [_]HelpSection{
         .{ .title = "Night mode", .keys = nk(&.{.night}) },
         .{ .title = "Fullscreen", .keys = nk(&.{.fullscreen}) },
         .{ .title = "Hide the header bar", .keys = nk(&.{.chrome}) },
+    } },
+    .{ .title = "Bookmarks", .items = &.{
+        .{ .title = "Bookmark this place, or remove its bookmark", .keys = nk(&.{.bookmark}) },
+        .{ .title = "Next / previous bookmark", .keys = nk(&.{ .bookmark_next, .bookmark_prev }) },
+        .{ .title = "Mark this place with a letter (type the letter next, e.g. ma)", .keys = nk(&.{.mark}) },
+        .{ .title = "Go to a mark (type its letter next, e.g. 'a)", .keys = nk(&.{.goto_mark}) },
+        .{ .title = "Bookmarks sidebar", .keys = nk(&.{.bookmarks}) },
     } },
     .{ .title = "General", .items = &.{
         .{ .title = "Open a document", .keys = nk(&.{.open}) },

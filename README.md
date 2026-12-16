@@ -16,6 +16,7 @@ Poppler and DjVuLibre.
 - Vim-style keys, count prefixes ("12G", "5j") and a ":" command bar with completion.
 - Incremental search with smart case. Matches are highlighted and you move between them with n and N.
 - Outline (table of contents) sidebar that you can use from the keyboard.
+- Bookmarks with optional titles and vim-style marks, saved for each file, with a sidebar list and a ribbon on bookmarked pages. See [Bookmarks](#bookmarks).
 - Links (PDF): click a link, or press f and type its label, to follow it. Rest the
   pointer on a link to a page, or press p and type its label, to preview
   where it leads at the document's zoom. Scroll the preview with the wheel
@@ -66,6 +67,11 @@ Run the unit tests:
 | t, Tab, F9 | Toggle the outline |
 | P | Toggle the page thumbnails in the sidebar |
 | O | Toggle the overview grid of all pages |
+| M | Bookmark this place, or remove its bookmark |
+| gb / gB | Next / previous bookmark |
+| m, then a letter | Set a mark |
+| ' or `, then a letter | Go to a mark |
+| B | Toggle the bookmarks in the sidebar |
 | i | Toggle night mode |
 | F, F11 | Fullscreen |
 | b | Hide or show the header bar |
@@ -144,6 +150,32 @@ To save a row, put the tabs in the header bar in place of the window title
 when there are two or more tabs: set `tabs-in-header = auto` in the
 `[view]` section of the config, or toggle it with `:tabsheader`. The page
 pill and the tab's tooltip then show the page, zoom and search status.
+
+## Bookmarks
+
+A bookmark records a page and the scroll offset inside it. Press M to
+bookmark the place at the top of the view, and M again at that place to
+remove the bookmark. `:bookmark title` adds a bookmark with a title, or
+renames the bookmark at this place. `:delbookmark` removes it. A bookmark
+without a title is listed as "Page N".
+
+gb and gB go to the next and previous bookmark, and wrap around at the
+ends of the document. They accept a count.
+
+A mark is a bookmark with a letter. Press m and a letter (a-z, A-Z) to set
+the mark at this place, and ' or ` and the letter to return to it. Setting
+a mark again moves it. Marks belong to the file; uppercase letters are not
+global.
+
+B or `:bookmarks` opens the Bookmarks page of the sidebar. Move with j and
+k, press Enter to go to a bookmark, and d, x or Delete to remove it.
+Bookmarked pages have a ribbon at their right edge in the viewer, and at
+the top of their thumbnail.
+
+Folio saves bookmarks in the sidecar file of the document, next to its
+annotations (see below). They are not written into the PDF, and they do
+not make the document "Edited". When the PDF changes on disk, the
+bookmarks of its path stay.
 
 ## Annotations
 
@@ -323,6 +355,7 @@ Type ":" and then a command. Unique prefixes work, and Tab completes.
     :close            :only
     :write [path]     :annotations     :color yellow|green|blue|pink|orange|purple
     :pages            :overview
+    :bookmark [title] :bookmarks       :delbookmark
     :draw             :font [family]   :config [edit|reload]
 
 ## Layout
@@ -331,7 +364,7 @@ Type ":" and then a command. Unique prefixes work, and Tab completes.
     src/app.zig        windows, tabs and split panes, sidebar, command bar,
                        key dispatch
     src/book.zig       an open document shared by panes: outline, annotations,
-                       sidecar file, export
+                       bookmarks, sidecar file, export
     src/viewer.zig     page canvas: scrolling, zoom, render cache, search
     src/canvas.zig     GtkWidget subclass that draws with GtkSnapshot render nodes
     src/render.zig     worker thread that renders pages into GPU textures
@@ -343,6 +376,7 @@ Type ":" and then a command. Unique prefixes work, and Tab completes.
     src/freetext.zig   text box layout, fonts and drawing
     src/pdfap.zig      text box appearance streams with embedded font subsets
     src/annotations.zig  annotation model, undo/redo store, JSON sidecar (tested)
+    src/bookmarks.zig  bookmarks and marks of a document (pure, tested)
     src/text.zig       page text: hit testing, motions, selection quads, hints (tested)
     src/layout.zig     continuous page layout math (pure, tested)
     src/keymap.zig     key and count state machine (pure, tested)

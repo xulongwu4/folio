@@ -199,6 +199,27 @@ pub fn cairo(snap: *c.GtkSnapshot, x: f64, y: f64, w: f64, h: f64) ?*c.cairo_t {
     return c.gtk_snapshot_append_cairo(snap, &r);
 }
 
+/// A bookmark ribbon with a notch cut into its end: hanging down from its
+/// top edge, or lying with the notch at its left end.
+pub fn ribbon(snap: *c.GtkSnapshot, color: c.GdkRGBA, x: f64, y: f64, w: f64, h: f64, hanging: bool) void {
+    const cr = cairo(snap, x, y, w, h) orelse return;
+    defer c.cairo_destroy(cr);
+    c.cairo_move_to(cr, x + w, y);
+    c.cairo_line_to(cr, x + w, y + h);
+    if (hanging) {
+        c.cairo_line_to(cr, x + w / 2, y + h - w / 2);
+        c.cairo_line_to(cr, x, y + h);
+        c.cairo_line_to(cr, x, y);
+    } else {
+        c.cairo_line_to(cr, x, y + h);
+        c.cairo_line_to(cr, x + h / 2, y + h / 2);
+        c.cairo_line_to(cr, x, y);
+    }
+    c.cairo_close_path(cr);
+    c.cairo_set_source_rgba(cr, color.red, color.green, color.blue, color.alpha);
+    c.cairo_fill(cr);
+}
+
 /// Intersection of two rectangles [x, y, w, h], or null when empty.
 pub fn intersect(a: [4]f64, b: [4]f64) ?[4]f64 {
     const x1 = @max(a[0], b[0]);

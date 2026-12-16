@@ -33,6 +33,12 @@ pub const Command = union(enum) {
     pages,
     /// Page thumbnails over the whole pane.
     overview,
+    /// Bookmark the place in view, or rename its bookmark; the title may be empty.
+    bookmark: []const u8,
+    /// Bookmarks in the sidebar.
+    bookmarks,
+    /// Remove the bookmark of the place in view.
+    delbookmark,
     /// Palette index.
     color: u8,
     /// Font family for text boxes; null shows the current one.
@@ -80,6 +86,9 @@ pub const specs = [_]Spec{
     .{ .name = "annotations", .usage = "annotations" },
     .{ .name = "pages", .usage = "pages" },
     .{ .name = "overview", .usage = "overview" },
+    .{ .name = "bookmark", .usage = "bookmark [title]" },
+    .{ .name = "bookmarks", .usage = "bookmarks" },
+    .{ .name = "delbookmark", .usage = "delbookmark" },
     .{ .name = "color", .usage = "color yellow|green|blue|pink|orange|purple" },
     .{ .name = "font", .usage = "font [family|system|sans|serif|monospace]" },
     .{ .name = "draw", .usage = "draw" },
@@ -111,6 +120,8 @@ const aliases = [_][2][]const u8{
     .{ "clo", "close" },
     .{ "on", "only" },
     .{ "qa", "quitall" },
+    .{ "bm", "bookmark" },
+    .{ "delbm", "delbookmark" },
 };
 
 const eql = std.mem.eql;
@@ -168,6 +179,9 @@ pub fn parse(line: []const u8) Command {
     if (eql(u8, name, "annotations")) return .annotations;
     if (eql(u8, name, "pages")) return .pages;
     if (eql(u8, name, "overview")) return .overview;
+    if (eql(u8, name, "bookmark")) return .{ .bookmark = arg };
+    if (eql(u8, name, "bookmarks")) return .bookmarks;
+    if (eql(u8, name, "delbookmark")) return .delbookmark;
     if (eql(u8, name, "color")) return .{ .color = @intCast(annotations.colorIndex(arg) orelse return usage) };
     if (eql(u8, name, "font")) return .{ .font = if (arg.len > 0) arg else null };
     if (eql(u8, name, "draw")) return .draw;
@@ -285,6 +299,19 @@ test "tab and pane commands" {
     try std.testing.expectEqual(Command.close, parse("clo"));
     try std.testing.expectEqual(Command.quitall, parse("qa"));
     try std.testing.expectEqual(@as(?[]const u8, null), parse("o").open);
+}
+
+test "bookmark commands" {
+    try testing.expectEqualStrings("", parse("bookmark").bookmark);
+    try testing.expectEqualStrings("Chapter 3: proofs", parse("bookmark  Chapter 3: proofs ").bookmark);
+    try testing.expectEqualStrings("x", parse("bm x").bookmark);
+    try testing.expectEqual(Command.bookmarks, parse("bookmarks"));
+    try testing.expectEqual(Command.delbookmark, parse("delb"));
+    try testing.expectEqual(Command.delbookmark, parse("delbm"));
+    try testing.expectEqualStrings("book", parse("book").unknown); // ambiguous
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings("bookmark [title]   ·   bookmarks", hint("bookm", &buf));
+    try testing.expectEqualStrings("bookmark [title]", hint("bookmark Intro", &buf));
 }
 
 test "config command" {
