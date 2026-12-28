@@ -3388,7 +3388,7 @@ const Reader = struct {
         const self = from(data);
         const about = c.adw_about_dialog_new();
         c.adw_about_dialog_set_application_name(@ptrCast(@alignCast(about)), "Folio");
-        c.adw_about_dialog_set_application_icon(@ptrCast(@alignCast(about)), "x-office-document");
+        c.adw_about_dialog_set_application_icon(@ptrCast(@alignCast(about)), "dev.folio.Reader");
         c.adw_about_dialog_set_version(@ptrCast(@alignCast(about)), version);
         c.adw_about_dialog_set_comments(@ptrCast(@alignCast(about)), "A keyboard-driven PDF reader written in Zig");
         c.adw_about_dialog_set_license_type(@ptrCast(@alignCast(about)), c.GTK_LICENSE_MIT_X11);

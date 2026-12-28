@@ -48,6 +48,11 @@ Run the unit tests:
 
     zig build test
 
+To add Folio to your application launcher, install it with its desktop entry
+and icon:
+
+    zig build -Doptimize=ReleaseSafe --prefix ~/.local
+
 ## Keys
 
 | Keys | Action |

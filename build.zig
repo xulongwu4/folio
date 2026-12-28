@@ -29,6 +29,9 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
     // File managers use this to make PDF thumbnails with "folio --thumbnail".
     b.installFile("data/folio.thumbnailer", "share/thumbnailers/folio.thumbnailer");
+    // The desktop entry and icon are named after the application ID, so desktops match them to Folio's windows.
+    b.installFile("data/dev.folio.Reader.desktop", "share/applications/dev.folio.Reader.desktop");
+    b.installFile("data/dev.folio.Reader.svg", "share/icons/hicolor/scalable/apps/dev.folio.Reader.svg");
 
     const run_step = b.step("run", "Run Folio");
     const run_cmd = b.addRunArtifact(exe);

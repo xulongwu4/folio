@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Folio
+GenericName=Document Viewer
+Comment=Keyboard-driven PDF and DjVu reader
+TryExec=folio
+Exec=folio %F
+Icon=dev.folio.Reader
+Terminal=false
+StartupNotify=true
+Categories=Office;Viewer;
+Keywords=pdf;djvu;reader;vim;annotate;
+MimeType=application/pdf;application/x-pdf;image/vnd.djvu;image/vnd.djvu+multipage;image/x-djvu;
