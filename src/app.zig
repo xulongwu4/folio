@@ -3391,7 +3391,7 @@ const Reader = struct {
         c.adw_about_dialog_set_application_icon(@ptrCast(@alignCast(about)), "dev.folio.Reader");
         c.adw_about_dialog_set_version(@ptrCast(@alignCast(about)), version);
         c.adw_about_dialog_set_comments(@ptrCast(@alignCast(about)), "A keyboard-driven PDF reader written in Zig");
-        c.adw_about_dialog_set_license_type(@ptrCast(@alignCast(about)), c.GTK_LICENSE_MIT_X11);
+        c.adw_about_dialog_set_license_type(@ptrCast(@alignCast(about)), c.GTK_LICENSE_GPL_3_0);
         c.adw_dialog_present(@ptrCast(@alignCast(about)), @ptrCast(@alignCast(self.window)));
     }
 

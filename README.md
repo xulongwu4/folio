@@ -389,3 +389,9 @@ Type ":" and then a command. Unique prefixes work, and Tab completes.
     src/config.zig     config file: parsing, defaults, template (tested)
     src/session.zig    per-file session in ~/.local/state/folio/session.ini
     src/style.css      custom styling
+
+## License
+
+Folio is free software under the GNU General Public License, version 3 or (at
+your option) any later version. See [LICENSE](LICENSE). Poppler and DjVuLibre,
+which it uses, are also under the GPL.
