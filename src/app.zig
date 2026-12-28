@@ -21,7 +21,7 @@ const Thumbs = @import("thumbs.zig").Thumbs;
 
 const gpa = std.heap.c_allocator;
 const css = @embedFile("style.css");
-const version = "0.3.1";
+const version = "0.3.2";
 
 var session: Session = undefined;
 /// Every window.
